@@ -93,11 +93,28 @@ local function dumpTarget(content)
     return nil, type(bin) == "string" and bin or "can not dump function."
 end
 
+-- undump can not read LuaJIT bytecode, so LuaJIT reports the line info itself.
+local function dumpJit(content)
+    local eval = require 'backend.worker.eval'
+    local ok, res = eval.lineinfo(content)
+    if not ok then
+        local log = require 'common.log'
+        log.error("ERROR:"..tostring(res))
+        return
+    end
+    local json = require 'common.json'
+    return json.decode(res)
+end
+
 return function (content, syntaxCompatibility)
+    local luaver = require 'backend.worker.luaver'
     local err
     local bin
     local cl, v
-    if syntaxCompatibility then
+    local proto = luaver.isjit and dumpJit(content)
+    if proto then
+        cl, v = { f = proto }, 0x51
+    elseif syntaxCompatibility then
         bin, err = dumpTarget(content)
         if not bin then
             local log = require 'common.log'

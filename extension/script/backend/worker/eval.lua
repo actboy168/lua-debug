@@ -49,6 +49,13 @@ generate("dump", function()
     end
 end)
 
+generate("lineinfo", function()
+    local eval_lineinfo = assert(rdebug.load(readfile 'backend.worker.eval.lineinfo'))
+    return function(content)
+        return rdebug.eval(eval_lineinfo, content)
+    end
+end)
+
 generate("ffi_reflect", function ()
     if not luaver.isjit then
         return
