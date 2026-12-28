@@ -8,9 +8,12 @@ on:
     - master
 jobs:
   clang-format:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # Ubuntu 26.04 no longer packages clang-format-15.
     steps:
-      - uses: actions/checkout@v3
-      - run: sudo apt-get install -y clang-format-15
-      - run: find src -iname *.cpp -o -iname *.c -o -iname *.h -o -iname *.inl | xargs clang-format-15 --dry-run --Werror
- 
+      - uses: actions/checkout@v6
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-format-15
+      - run: |
+          find src -type f \( -iname '*.cpp' -o -iname '*.c' -o -iname '*.h' -o -iname '*.inl' \) \
+            -exec clang-format-15 --dry-run --Werror {} +
