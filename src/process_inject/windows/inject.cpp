@@ -1,8 +1,8 @@
 #include <Windows.h>
 #include <bee/lua/module.h>
+#include <bee/lua/path_check.h>
 #include <bee/lua/udata.h>
 #include <bee/subprocess.h>
-#include <bee/win/wtf8.h>
 
 #include <algorithm>
 #include <lua.hpp>
@@ -17,8 +17,11 @@ static std::string_view checkstrview(lua_State* L, int idx) {
 }
 
 static std::wstring checkstring(lua_State* L, int idx) {
-    auto str = checkstrview(L, idx);
-    return bee::wtf8::u2w(str);
+    std::wstring path;
+    if (auto e = bee::check_path(checkstrview(L, idx), path); e != bee::path_error::none) {
+        luaL_argerror(L, idx, bee::path_error_message(e));
+    }
+    return path;
 }
 
 static int injectdll(lua_State* L) {

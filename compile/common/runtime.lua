@@ -12,6 +12,7 @@ local bindir = "publish/runtime/"..lm.runtime_platform
 lm:source_set 'onelua' {
     includes = {
         "3rd/bee.lua/3rd/lua55/",
+        "3rd/bee.lua/3rd/lua-patch/",
         "3rd/bee.lua/",
         "src/luadebug/",
     },
@@ -60,6 +61,7 @@ lm:source_set 'luadbg' {
     },
     windows = {
         defines = {
+            "NOMINMAX",
             "_CRT_SECURE_NO_WARNINGS",
             "_WIN32_WINNT=0x0602",
         },
@@ -214,7 +216,6 @@ for _, luaver in ipairs {
         includes = {
             luaSrcDir,
             "3rd/bee.lua/",
-            "3rd/bee.lua/3rd/lua-seri",
             "src/luadebug/",
         },
         sources = {
@@ -232,6 +233,7 @@ for _, luaver in ipairs {
                 ("LUA_DLL_VERSION="..luaver)
             },
             links = {
+                "advapi32",
                 "version",
                 "ws2_32",
                 "user32",

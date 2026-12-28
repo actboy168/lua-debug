@@ -3,7 +3,6 @@
 #endif
 
 #include <3rd/fmt/format.cc>
-#include <bee/lua/error.cpp>
 #include <bee/net/endpoint.cpp>
 #include <bee/net/event.cpp>
 #include <bee/net/socket.cpp>
@@ -21,6 +20,7 @@
 #    include <bee/win/afd/afd.cpp>
 #    include <bee/win/afd/poller.cpp>
 #    include <bee/win/afd/poller_fd.cpp>
+#    include <bee/win/file_holders.cpp>
 #    include <bee/win/unicode.cpp>
 #    include <bee/win/wtf8.cpp>
 #else

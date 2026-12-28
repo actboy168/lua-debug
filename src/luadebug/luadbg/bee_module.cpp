@@ -23,10 +23,10 @@
 extern "C" {
 #include <3rd/lua-patch/bee_newstate.c>
 }
-#include <3rd/lua-seri/lua-seri.cpp>
 #include <bee/lua/error.cpp>
 #include <bee/lua/file.cpp>
 #include <bee/lua/luaref.cpp>
+#include <bee/lua/serialization.cpp>
 #include <bee/version.cpp>
 #include <binding/lua_channel.cpp>
 #include <binding/lua_epoll.cpp>

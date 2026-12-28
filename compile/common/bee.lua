@@ -3,14 +3,6 @@ local lm = require "luamake"
 lm.rootdir = "../../3rd/bee.lua"
 
 lm:source_set "source_bee" {
-    includes = "3rd/lua55",
-    sources = "3rd/lua-seri/lua-seri.cpp",
-    msvc = {
-        flags = "/wd4244"
-    }
-}
-
-lm:source_set "source_bee" {
     sources = "3rd/fmt/format.cc",
 }
 
@@ -111,6 +103,7 @@ lm:source_set "source_bee" {
     },
     sources = {
         "binding/*.cpp",
+        "!binding/lua_tls.cpp", -- The debugger does not need a TLS backend.
         "3rd/lua-patch/bee_newstate.c",
     },
     windows = {
@@ -119,6 +112,7 @@ lm:source_set "source_bee" {
             "binding/port/lua_windows.cpp",
         },
         links = {
+            "advapi32",
             "ntdll",
             "ws2_32",
             "ole32",
@@ -178,7 +172,7 @@ lm:source_set "source_lua" {
 }
 
 lm:source_set "source_lua" {
-    includes = "3rd/lua55",
+    includes = { "3rd/lua55", "3rd/lua-patch" },
     sources = {
         "3rd/lua55/onelua.c",
     },
@@ -225,6 +219,7 @@ lm:source_set "source_lua" {
 }
 
 lm:source_set "source_bootstrap" {
+    defines = "BEE_STATIC",
     deps = {
         "source_bee",
         "source_lua",
