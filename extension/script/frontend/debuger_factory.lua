@@ -105,6 +105,9 @@ local function bootstrapMakeExe(c, luaexe, args, address, dbg)
         (dbg / "script" / "launch.lua"):string(),
         table.concat(params, "/")
     )
+    if c.stdout then
+        script = "io.stdout:setvbuf('no') " .. script
+    end
     local bash = platform_os() ~= "windows"
     if bash then
         script = script:gsub('%[%[', '"'):gsub('%]%]', '"')
@@ -177,7 +180,7 @@ local function create_luaexe_in_terminal(_, args, dbg, address)
     return option
 end
 
-local function create_luaexe_in_console(args, dbg, address)
+local function create_luaexe_in_console(args, dbg, address, stdio)
     initialize(args)
     local luaexe, err = checkLuaExe(args, dbg)
     if not luaexe then
@@ -186,6 +189,9 @@ local function create_luaexe_in_console(args, dbg, address)
     local option = {
         console = 'hide',
         searchPath = true,
+        stdin = stdio and stdio.stdin,
+        stdout = stdio and stdio.stdout,
+        stderr = stdio and stdio.stderr,
     }
     if useWSL then
         local SystemRoot = (os.getenv "SystemRoot") or "C:\\WINDOWS"

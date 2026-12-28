@@ -675,7 +675,7 @@ local function varCreate(t)
     local vars = t.vars
     local name = t.name
     local extand = t.varRef.extand
-    if extand[name] then
+    if extand[name] and extand[name].generation == t.varRef.generation then
         local index = extand[name].index
         local nameidx = extand[name].nameidx
         local var = vars[index]
@@ -685,7 +685,7 @@ local function varCreate(t)
             return {}
         end
         local newname = ("%s #%d"):format(name, nameidx)
-        if extand[newname] then
+        if extand[newname] and extand[newname].generation == t.varRef.generation then
             local log = require 'common.log'
             log.error("same name variables: "..name)
             return {}
@@ -707,6 +707,7 @@ local function varCreate(t)
     var.evaluateName = t.evaluateName
     vars[#vars + 1] = var
     extand[name] = {
+        generation = t.varRef.generation,
         calcValue = t.calcValue,
         evaluateName = t.evaluateName,
         index = #vars,
@@ -1372,6 +1373,9 @@ function m.extand(valueId, filter, start, count)
     if not varRef then
         return nil, 'Error variablesReference'
     end
+    -- Keep setters for previous pages, but only disambiguate duplicate names
+    -- within the current variables response.
+    varRef.generation = (varRef.generation or 0) + 1
     return extandValue(varRef, filter, start, count)
 end
 

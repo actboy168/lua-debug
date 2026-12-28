@@ -51,6 +51,19 @@ luamake lua compile/download_deps.lua
 luamake -mode release
 ```
 
+## Command-line debugging
+
+After building, run the debugger directly from the repository root.
+
+```sh
+publish/bin/lua-debug cli --break 3 -c locals -c "eval x + y" -c continue test/cli/target.lua demo
+```
+
+On Windows, use `publish\bin\lua-debug.exe`. For an interactive session, omit
+`-c` and send one command per line on stdin. The CLI writes JSON Lines to
+stdout, including the script's output and exit code. Run `lua-debug cli --help`
+or see the [CLI guide](docs/CLI.md) for the command and response formats.
+
 ## Install to VSCode
 
 1. Install extension `actboy168.lua-debug`

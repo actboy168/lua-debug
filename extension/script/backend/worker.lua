@@ -326,10 +326,14 @@ local function findFrame(id)
     return L
 end
 
-function CMD.scopes(pkg)
-    local coid = (pkg.frameId >> 16) + 1
-    local depth = pkg.frameId & 0xFFFF
+local function selectFrame(frameId)
+    local coid = (frameId >> 16) + 1
     hookmgr.sethost(assert(findFrame(coid)))
+    return frameId & 0xFFFF
+end
+
+function CMD.scopes(pkg)
+    local depth = selectFrame(pkg.frameId)
     sendToMaster 'scopes' {
         command = pkg.command,
         seq = pkg.seq,
@@ -421,7 +425,7 @@ function CMD.writeMemory(pkg)
 end
 
 function CMD.setExpression(pkg)
-    local depth = pkg.frameId & 0xFFFF
+    local depth = selectFrame(pkg.frameId)
     local ok, result = evaluate.set(depth, pkg.expression, pkg.value)
     if not ok then
         sendToMaster 'setExpression' {
@@ -441,7 +445,7 @@ function CMD.setExpression(pkg)
 end
 
 function CMD.evaluate(pkg)
-    local depth = pkg.frameId & 0xFFFF
+    local depth = selectFrame(pkg.frameId)
     local ok, result = evaluate.run(depth, pkg.expression, pkg.context)
     if not ok then
         sendToMaster 'evaluate' {

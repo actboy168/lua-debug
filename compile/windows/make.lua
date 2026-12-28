@@ -8,11 +8,13 @@ require "compile.common.run_luamake"
 
 lm:build "x86_64" {
     rule = "run_luamake",
+    deps = "compile_to_luadbg",
     inputs = "compile/windows/runtime.lua",
     args = {
         "-builddir", "build/win32-x64/"..lm.mode,
         "-runtime_platform", "win32-x64",
-        "-arch", "x86_64"
+        "-arch", "x86_64",
+        "-luadbg_headers", "external",
     },
 }
 

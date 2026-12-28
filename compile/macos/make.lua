@@ -18,11 +18,13 @@ if lm.platform == "darwin-arm64" then
     require "compile.common.run_luamake"
     lm:build "x86_64" {
         rule = "run_luamake",
+        deps = "compile_to_luadbg",
         inputs = "compile/macos/runtime.lua",
         args = {
             "-builddir", "build/darwin-x64/"..lm.mode,
             "-runtime_platform", "darwin-x64",
             "-target", "x86_64-apple-macos10.12",
+            "-luadbg_headers", "external",
         },
     }
 end

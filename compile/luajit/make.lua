@@ -11,17 +11,17 @@ local LUAJIT_NUMMODE = defined.LUAJIT_NUMMODE
 local luajitDir = defined.luajitDir
 
 local LJLIB_C = {
-    luajitDir .. "/lib_base.c ",
-    luajitDir .. "/lib_math.c ",
-    luajitDir .. "/lib_bit.c ",
-    luajitDir .. "/lib_string.c ",
-    luajitDir .. "/lib_table.c ",
-    luajitDir .. "/lib_io.c ",
-    luajitDir .. "/lib_os.c ",
-    luajitDir .. "/lib_package.c ",
-    luajitDir .. "/lib_debug.c ",
-    luajitDir .. "/lib_jit.c ",
-    luajitDir .. "/lib_ffi.c ",
+    luajitDir .. "/lib_base.c",
+    luajitDir .. "/lib_math.c",
+    luajitDir .. "/lib_bit.c",
+    luajitDir .. "/lib_string.c",
+    luajitDir .. "/lib_table.c",
+    luajitDir .. "/lib_io.c",
+    luajitDir .. "/lib_os.c",
+    luajitDir .. "/lib_package.c",
+    luajitDir .. "/lib_debug.c",
+    luajitDir .. "/lib_jit.c",
+    luajitDir .. "/lib_ffi.c",
     luajitDir .. "/lib_buffer.c",
 }
 
@@ -31,9 +31,11 @@ local function buildvmX(value)
         deps = "buildvm",
         args = {
             "$bin/buildvm",
-            string.format(" -m %s -o ", value), "$out",
+            "-m", value, "-o", "$out",
+            -- buildvm assigns function IDs in this order. Luamake sorts $in.
             LJLIB_C,
         },
+        inputs = LJLIB_C,
         outputs = lm.bindir .. "/" .. fileName,
     }
 end
@@ -65,7 +67,7 @@ lm:build "lj_folddef.h" {
     deps = "buildvm",
     args = {
         "$bin/buildvm",
-        " -m folddef -o ", "$out", "$in",
+        "-m", "folddef", "-o", "$out", "$in",
     },
     inputs = luajitDir .. "/lj_opt_fold.c",
     outputs = lm.bindir .. "/lj_folddef.h",
@@ -91,8 +93,8 @@ lm:build "lj_vm.obj" {
         "-D" .. LUAJIT_NUMMODE,
         "-fno-stack-protector",
         "-D" .. LUAJIT_UNWIND_EXTERNAL,
-        lm.os == "macos" and "-target " .. lm.target,
-        "-c -o", "$out", "$in",
+        lm.os == "macos" and { "-target", lm.target },
+        "-c", "-o", "$out", "$in",
     },
     inputs = lm.bindir .. "/lj_vm.S",
     outputs = lm.bindir .. "/lj_vm.obj",
