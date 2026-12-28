@@ -1,143 +1,197 @@
 local net = require 'common.net'
 local proto = require 'common.protocol'
+local async = require 'bee.async'
+local socket = require 'bee.socket'
+local time = require 'bee.time'
+local fs = require 'bee.filesystem'
+local platform = require 'bee.platform'
+
+local loop = net.loop
 
 local function parseAddress(param)
     local mode, address = param:match "^([a-z]+):(.*)"
-    if address:sub(1,1) == '@' then
-        local fs = require "bee.filesystem"
-        address = address:gsub("%$tmp", (fs.temp_directory_path():string():gsub("([/\\])$", "")))
-        return {
-            protocol = 'unix',
-            address = address:sub(2),
-            mode = mode,
-        }
+    if mode ~= "connect" and mode ~= "listen" then
+        error "Invalid socket mode."
+    end
+    if address:sub(1, 1) == '@' then
+        local path = address:sub(2):gsub("%$tmp", function()
+            return (fs.temp_directory_path():string():gsub("([/\\])$", ""))
+        end)
+        return mode, "unix", socket.endpoint("unix", path), path
     end
     local ipv4, port = address:match("(%d+%.%d+%.%d+%.%d+):(%d+)")
     if ipv4 then
-        return {
-            protocol = 'tcp',
-            address = ipv4,
-            port = tonumber(port),
-            mode = mode,
-        }
+        return mode, "tcp", socket.endpoint("hostname", ipv4, tonumber(port))
     end
     local ipv6, port = address:match("%[([%d:a-fA-F]+)%]:(%d+)")
     if ipv6 then
-        return {
-            protocol = 'tcp6',
-            address = ipv6,
-            port = tonumber(port),
-            mode = mode,
-        }
+        return mode, "tcp6", socket.endpoint("hostname", ipv6, tonumber(port))
     end
     error "Invalid address."
 end
 
-return function (param)
-    local t = parseAddress(param)
+local function close(fd)
+    loop:cancel(fd)
+    fd:close()
+end
+
+return function(param)
+    local mode, protocol, endpoint, path = parseAddress(param)
+    assert(endpoint, "Invalid address.")
+    local listener, pending, session
+    local reader, writer
+    local input = ""
+    local output = {}
     local stat = {}
-    local readbuf = ''
-    local writebuf = ''
-    local server = nil
-    local session = nil
-    local closefunc = function () end
-    local m = {}
-    local function cleanup()
-        session = nil
-        readbuf = ''
-        writebuf = ''
+    local closefunc = function() end
+    local m = { update = net.update }
+
+    local function disconnect()
+        close(session)
+        session, reader, writer = nil, nil, nil
+        input = ""
         stat = { debug = stat.debug }
         closefunc()
     end
-    local function init_session(s)
-        if session then
-            return
-        end
-        session = s
-        function session:on_data(data)
-            readbuf = readbuf .. data
-        end
-        function session:on_close()
-            cleanup()
-        end
-        return true
-    end
-    if t.mode == "connect" then
-        local function try_connect()
-            local s = net.connect(t.protocol, t.address, t.port)
-            if s then
-                function s:on_connected()
-                    local ok = init_session(s)
-                    assert(ok)
-                    if writebuf ~= '' then
-                        s:write(writebuf)
-                        writebuf = ''
-                    end
+
+    local function connected(fd)
+        local function complete(op, status)
+            -- A cancelled operation may finish after the next client connects.
+            if session ~= fd then
+                return
+            end
+            if op == async.OP_WRITE then
+                if status ~= async.SUCCESS or not reader then
+                    disconnect()
                 end
-                function s:on_error()
-                    try_connect()
+            elseif status == async.SUCCESS then
+                input = input .. reader:read()
+                if not reader:submit() then
+                    disconnect()
                 end
+            elseif status == async.CLOSE and writer:buffered() > 0 then
+                -- Finish queued replies after the peer shuts down its write side.
+                reader = nil
             else
-                net.async(try_connect)
+                disconnect()
             end
         end
-        try_connect()
-    elseif t.mode == "listen" then
-        server = assert(net.listen(t.protocol, t.address, t.port))
-        function server:on_accepted(new_s)
-            return init_session(new_s)
+        session = fd
+        reader = loop:readbuf(fd, 65536, complete)
+        writer = loop:writebuf(fd, complete)
+        if not reader:submit() then
+            disconnect()
+            return
         end
-    else
-        return
+        if #output > 0 then
+            for _, data in ipairs(output) do
+                writer:write(data)
+            end
+            output = {}
+            if not writer:submit() then
+                disconnect()
+            end
+        end
     end
+
+    local function accept(_, status, fd)
+        if listener then
+            assert(loop:submit_accept(listener, accept))
+        end
+        if status == async.SUCCESS then
+            if listener and not session then
+                connected(fd)
+            else
+                fd:close()
+            end
+        end
+    end
+
+    local function connect()
+        local fd = assert(socket.create(protocol))
+        assert(loop:associate(fd))
+        pending = fd
+        local function finish(_, status)
+            if pending ~= fd then
+                return
+            end
+            pending = nil
+            if status == async.SUCCESS then
+                connected(fd)
+            else
+                close(fd)
+                net.retry(connect)
+            end
+        end
+        if not loop:submit_connect(fd, endpoint, finish) then
+            finish(nil, async.ERROR)
+        end
+    end
+
+    if mode == "connect" then
+        connect()
+    else
+        listener = assert(socket.create(protocol))
+        if path then
+            fs.remove(path)
+        end
+        if platform.os ~= "windows" then
+            assert(listener:option("reuseaddr", 1))
+        end
+        assert(listener:bind(endpoint))
+        assert(listener:listen())
+        assert(loop:associate(listener))
+        assert(loop:submit_accept(listener, accept))
+    end
+
     function m.event_close(f)
         closefunc = f
     end
+
     function m.debug(v)
         stat.debug = v
     end
+
     function m.sendmsg(pkg)
         local data = proto.send(pkg, stat)
-        if session == nil then
-            writebuf = writebuf .. data
+        if not session then
+            output[#output + 1] = data
             return
         end
-        session:write(data)
+        writer:write(data)
+        -- false means an in-flight write will drain the rest of the queue.
+        if writer:submit() == nil then
+            disconnect()
+        end
     end
+
     function m.recvmsg()
-        local data = readbuf
-        readbuf = ''
+        local data = input
+        input = ""
         return proto.recv(data, stat)
     end
-    function m.update(timeout)
-        net.update(timeout)
-    end
+
     function m.closeall()
-        local fds = {}
-        if t.mode == "connect" then
-            if session == nil then
-                return
-            end
-            session:close()
-            fds[1] = session
-        elseif t.mode == "listen" then
-			fds[1] = server
-			if session ~= nil then
-				session:close()
-				fds[2] = session
-			end
-			server:close()
+        net.cancel_retry(connect)
+        if pending then
+            close(pending)
+            pending = nil
         end
-        local function is_finish()
-            for _, fd in ipairs(fds) do
-                if not fd:is_closed() then
-                    return false
-                end
-            end
-            return true
+        if listener then
+            close(listener)
+            listener = nil
         end
-        while not is_finish() do
-            net.update(0)
+        -- Give final DAP events a chance to flush even if the peer stops reading.
+        local deadline = time.monotonic() + 300
+        while writer and writer:buffered() > 0 do
+            local remaining = deadline - time.monotonic()
+            if remaining <= 0 then
+                break
+            end
+            net.update(remaining)
+        end
+        if session then
+            disconnect()
         end
     end
     return m

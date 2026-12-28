@@ -8,6 +8,7 @@ local process_inject = require 'frontend.process_inject'
 local server
 local client
 local initReq
+local closing = false
 local m = {}
 
 local function getUnixAddress(pid)
@@ -181,14 +182,14 @@ local function proxy_launch(pkg)
     if args.runtimeExecutable and args.inject ~= "none" then
         args.console = "internalConsole"
     end
-    if args.console == 'integratedTerminal' or args.console == 'externalTerminal' then
-        if not proxy_launch_terminal(pkg) then
-            return
+    local terminal = args.console == 'integratedTerminal' or args.console == 'externalTerminal'
+    local launch = terminal and proxy_launch_terminal or proxy_launch_console
+    if not launch(pkg) then
+        if server then
+            server.closeall()
+            server = nil
         end
-    else
-        if not proxy_launch_console(pkg) then
-            return
-        end
+        return
     end
     server.sendmsg(initReq)
     server.sendmsg(pkg)
@@ -199,6 +200,11 @@ local function proxy_start(pkg)
         proxy_attach(pkg)
     elseif pkg.arguments.request == 'launch' then
         proxy_launch(pkg)
+    end
+    if server then
+        server.event_close(function()
+            closing = true
+        end)
     end
 end
 
@@ -228,11 +234,11 @@ local function send(pkg)
 end
 
 function m.update()
-    net.update(10)
+    -- Only the stdio frontend needs periodic checks for input.
+    if not closing then
+        net.update(client.event_close and -1 or 10)
+    end
     if server then
-        server.event_close(function()
-            os.exit(0, true)
-        end)
         while true do
             local pkg = server.recvmsg()
             if pkg then
@@ -240,6 +246,13 @@ function m.update()
             else
                 break
             end
+        end
+        if closing then
+            server.closeall()
+            if client.closeall then
+                client.closeall()
+            end
+            os.exit(0, true)
         end
     end
     while true do
@@ -254,6 +267,12 @@ end
 
 function m.init(io)
     client = io
+    if client.event_close then
+        client.event_close(function()
+            closing = server ~= nil
+            initReq = nil
+        end)
+    end
 end
 
 return m

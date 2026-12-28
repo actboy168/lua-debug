@@ -1,5 +1,5 @@
 local ev = require 'backend.event'
-local thread = require 'bee.thread'
+local net = require 'common.net'
 local stdio = require 'luadebug.stdio'
 local channel = require "bee.channel"
 
@@ -33,11 +33,11 @@ local function event_close()
     if not initialized then
         return
     end
+    initialized = false
     mgr.workerBroadcast {
-        cmd = 'terminated',
+        cmd = 'disconnect',
     }
     ev.emit('close')
-    initialized = false
     seq = 0
 end
 
@@ -216,7 +216,6 @@ local function update_once()
         end
     end
     update_redirect()
-    socket.update(0)
     local req = socket.recvmsg()
     if not req then
         return true
@@ -248,14 +247,17 @@ local function update_once()
 end
 
 function mgr.update()
+    local wait = net.watch(masterThread)
     while not quit do
-        if update_once() then
-            thread.sleep(10)
+        if update_once() and not quit then
+            -- Redirected stdout/stderr are pipes without async notifications.
+            wait((redirect.stdout or redirect.stderr) and 10 or -1)
         end
     end
     local event = require 'backend.master.event'
     event.terminated()
     socket.closeall()
+    net.loop:stop()
     channel.destroy("DbgMaster")
 end
 

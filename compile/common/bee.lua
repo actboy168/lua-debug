@@ -38,7 +38,11 @@ lm:source_set "source_bee" {
         ".",
         "3rd/lua55/",
     },
-    sources = "bee/**/*.cpp",
+    sources = {
+        "bee/**/*.cpp",
+        "!bee/net/bpoll_*.cpp",
+        "!bee/win/afd/*.cpp",
+    },
     windows = {
         sources = need "win"
     },
@@ -103,6 +107,7 @@ lm:source_set "source_bee" {
     },
     sources = {
         "binding/*.cpp",
+        "!binding/lua_epoll.cpp",
         "!binding/lua_tls.cpp", -- The debugger does not need a TLS backend.
         "3rd/lua-patch/bee_newstate.c",
     },

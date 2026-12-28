@@ -38,7 +38,7 @@ local WorkerChannel = ('DbgWorker(%s)'):format(WorkerIdent)
 local masterThread = assert(channel.query 'DbgMaster')
 local workerThread = channel.create(WorkerChannel)
 
-local function workerThreadUpdate(timeout)
+local function workerThreadUpdate()
     while true do
         local ok, msg = workerThread:pop()
         if not ok then
@@ -54,10 +54,15 @@ local function workerThreadUpdate(timeout)
             log.error("ERROR:"..err)
         end
     end
-    if timeout then
-        --TODO
-        thread.sleep(timeout)
+end
+
+local wait
+local function waitForCommand()
+    if not wait then
+        wait = require("common.net").watch(workerThread)
     end
+    wait(-1)
+    workerThreadUpdate()
 end
 
 local function sendToMaster(cmd)
@@ -705,11 +710,8 @@ local function runLoop(reason, level)
     sendToMaster 'eventStop' (reason)
     skipFrame = level or 0
     workerThreadUpdate()
-    while true do
-        workerThreadUpdate(10)
-        if state ~= 'stopped' then
-            break
-        end
+    while state == 'stopped' do
+        waitForCommand()
     end
 end
 
@@ -733,7 +735,7 @@ end
 
 local function debuggeeReady()
     while suspend do
-        workerThreadUpdate(10)
+        waitForCommand()
     end
     if initialized then
         return true
@@ -971,6 +973,9 @@ end
 
 function event.exit()
     sendToMaster 'exitWorker' {}
+    if wait then
+        require("common.net").loop:stop()
+    end
     channel.destroy(WorkerChannel)
 end
 

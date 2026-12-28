@@ -173,6 +173,9 @@ end
 function session:close()
     local process = self.process
     if not process then
+        if self.socket then
+            self.socket.closeall()
+        end
         return
     end
     if not self.exitCode then
@@ -188,6 +191,7 @@ function session:close()
         end
         process:wait()
     end
+    self.socket.closeall()
     require("bee.filesystem.try").remove(self.socketPath)
 end
 
