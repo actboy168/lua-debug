@@ -98,7 +98,8 @@ local function updateBreakpoint(src, breakpoints)
 end
 
 local function NormalizeErrorMessage(what, err)
-    return ("%s: %s."):format(what, err:gsub("^:%d+: %(EVAL%):%d+: (.*)$", "%1"))
+    local message = (err or "Non-string error"):gsub("^:%d+: ", ""):gsub("^%(EVAL%):%d+: ", "")
+    return ("%s: %s."):format(what, message)
 end
 
 local function setBreakPointUnverified(bp, errmsg)
@@ -215,19 +216,33 @@ function m.set_bp(clientsrc, breakpoints)
     updateHook(true)
 end
 
+local function evalCondition(bp, kind, expression, level, symbol)
+    local ok, res = eval.eval(expression, level, symbol)
+    local err = bp.conditionError
+    if ok then
+        -- A successful condition cannot clear an error in the hit count check.
+        if not err or err.kind ~= kind then return res end
+        bp.conditionError = nil
+    else
+        if err and err.kind == kind and err.value == res then return false end
+        bp.conditionError = { kind = kind, value = res }
+    end
+    ev.emit('breakpoint', 'changed', {
+        id = bp.id,
+        line = bp.line,
+        verified = true,
+        message = not ok and NormalizeErrorMessage(kind, res) or nil,
+    })
+    return ok and res
+end
+
 function m.exec(bp)
-    if bp.condition then
-        local ok, res = eval.eval(bp.condition)
-        if not ok or not res then
-            return false
-        end
+    if bp.condition and not evalCondition(bp, "Condition Error", bp.condition) then
+        return false
     end
     bp.statHit = bp.statHit + 1
-    if bp.hitCondition then
-        local ok, res = eval.eval(bp.statHit..' '..bp.hitCondition)
-        if not ok or res ~= true then
-            return false
-        end
+    if bp.hitCondition and evalCondition(bp, "HitCondition Error", bp.statHit..' '..bp.hitCondition) ~= true then
+        return false
     end
     if bp.statLog then
         local res = bp.statLog[1]:gsub('{%d+}', function(key)
@@ -331,11 +346,7 @@ function m.hitExceptionBreakpoint(flags, level, error)
     for _, flag in ipairs(flags) do
         local bp = exceptionFilters[flag]
         if bp then
-            if not bp.condition then
-                return bp
-            end
-            local ok, res = eval.eval(bp.condition, level, { error = error })
-            if ok and res then
+            if not bp.condition or evalCondition(bp, "Condition Error", bp.condition, level, { error = error }) then
                 return bp
             end
         end

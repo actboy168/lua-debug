@@ -38,6 +38,7 @@ local WorkerChannel = ('DbgWorker(%s)'):format(WorkerIdent)
 
 local masterThread = assert(channel.query 'DbgMaster')
 local workerThread = channel.create(WorkerChannel)
+local pendingEvents = false
 
 local function workerThreadUpdate()
     while true do
@@ -73,6 +74,7 @@ local function sendToMaster(cmd)
 end
 
 ev.on('breakpoint', function(reason, bp)
+    if bp.message then pendingEvents = true end
     sendToMaster 'eventBreakpoint' {
         reason = reason,
         breakpoint = bp,
@@ -80,6 +82,7 @@ ev.on('breakpoint', function(reason, bp)
 end)
 
 ev.on('output', function(body)
+    if body.data then pendingEvents = true end
     sendToMaster 'eventOutput' (body)
 end)
 
@@ -133,6 +136,7 @@ end
 function CMD.disconnect()
     if initialized then
         initialized = false
+        pendingEvents = false
         state = 'running'
         ev.emit('terminated')
         sendToMaster 'eventThread' {
@@ -460,6 +464,10 @@ function CMD.evaluate(pkg)
         ok, result = watch.add(depth, pkg.expression)
     elseif pkg.context == "lua-unwatch" then
         ok, result = watch.remove(pkg.expression)
+    elseif pkg.context == "lua-snapshot" then
+        ok, result = watch.snapshot(depth, pkg.expression)
+    elseif pkg.context == "lua-diff" then
+        ok, result = watch.diff(depth)
     else
         ok, result = evaluate.run(depth, pkg.expression, pkg.context)
     end
@@ -735,7 +743,7 @@ end
 local function runLoop(reason, level)
     baseL = hookmgr.gethost()
     sendToMaster 'eventStop' (reason)
-    watch.pending = false
+    pendingEvents = false
     skipFrame = level or 0
     workerThreadUpdate()
     while state == 'stopped' do
@@ -1018,9 +1026,9 @@ function event.setThreadName(name)
 end
 
 function event.exit()
-    sendToMaster 'exitWorker' { flush = watch.pending }
-    -- The process can exit while the master is still encoding the last changes.
-    if watch.pending then
+    sendToMaster 'exitWorker' { flush = pendingEvents }
+    -- The master may still be encoding a watch change or breakpoint diagnostic.
+    if pendingEvents then
         local time = require 'bee.time'
         local deadline = time.monotonic() + 500
         wait = wait or require("common.net").watch(workerThread)

@@ -7,9 +7,11 @@ local readSource = require 'frontend.cli.source'
 
 local usage = [[
 Usage: lua-debug cli [options] SCRIPT [ARG ...]
+       lua-debug cli --attach ADDRESS [options]
        lua-debug cli --session ID [--timeout MS] [-c COMMAND ...]
+  --attach ADDRESS   Connect to a Lua debugger at IP:PORT, [IPv6]:PORT or @PATH
   --lua VERSION      lua51, lua52, lua53, lua54 (default), lua55, luajit, lua-latest
-  --cwd DIR          Working directory of the script
+  --cwd DIR          Script working directory or local project root for --attach
   --break LOCATION   Run to a breakpoint (repeatable, e.g. "file.lua:5 if x > 2")
   --run              Skip the entry stop
   --timeout MS       Max time per command (default 10000)
@@ -18,14 +20,16 @@ Usage: lua-debug cli [options] SCRIPT [ARG ...]
   --session ID       Send commands to a kept session (default: status)
   -c COMMAND         Run a command (repeatable)
 
-For a new script without -c or --keep, read commands from stdin. Results are JSON Lines.
+Without -c or --keep, a new session reads commands from stdin. Results are JSON Lines.
+With --attach, use --break FILE:N before the first stop. Quit detaches and resumes Lua.
 Commands: status, break [FILE:]N [if EXPR], logpoint [FILE:]N MESSAGE, clear [FILE:]N,
           breakpoints, locations FIRST [LAST], continue, next, step, out, stack [N],
           frame N (1-based), source [N], locals [--names | NAME ...], scopes,
           variables REF [START COUNT], variables REF named START COUNT [TEXT],
-          eval EXPR, watch PATH, unwatch [PATH], exception, quit
+          eval EXPR, snapshot [PATH ...], diff, watch PATH, unwatch [PATH], exception, quit
 Variable pages use zero-based starts. TEXT matches part of a field name literally.
 Watch a variable or dotted field (e.g. player.hp) at Lua line boundaries.
+Snapshot saves named paths or all visible locals. Diff compares the selected frame to that snapshot.
 Kept sessions also support run, pause, wait.
 ]]
 
@@ -60,12 +64,25 @@ local function absolute(s)
     return fs.absolute(fs.path(s)):lexically_normal():string()
 end
 
-local function parse(argv)
-    local opts = { timeout = 10000, commands = {}, breaks = {} }
+local function attachAddress(address)
+    local endpoint = require("bee.socket").endpoint
+    if address:sub(1, 1) == "@" then
+        if #address > 1 and endpoint("unix", address:sub(2)) then return address end
+    else
+        local ip, port = address:match("^(.-):(%d+)$")
+        port = tonumber(port)
+        if port and port > 0 and port <= 65535 then
+            local ipv6 = ip:match("^%[([%x:]+)%]$")
+            if endpoint(ipv6 and "inet6" or "inet", ipv6 or ip, port) then return address end
+        end
+    end
+    error("Expected --attach IP:PORT, [IPv6]:PORT or @PATH", 0)
+end
+
+local function parse(argv, opts)
     local args = {
         request = "launch",
         type = "lua",
-        luaVersion = "lua54",
         stopOnEntry = true,
         -- The bundled Windows interpreters read filenames through the CRT.
         sourceCoding = platform.os == "windows" and "ansi" or "utf8",
@@ -93,6 +110,10 @@ local function parse(argv)
             break
         elseif option == "--help" or option == "-h" then
             return
+        elseif option == "--attach" then
+            args.request = "attach"
+            if args.address then error("Duplicate --attach", 0) end
+            args.address = attachAddress(value())
         elseif option == "--lua" then
             local v = value()
             if not v:match("^lua5[1-5]$") and v ~= "luajit" and v ~= "lua-latest" then
@@ -135,17 +156,23 @@ local function parse(argv)
     if opts.idleTimeout and not opts.keep then
         error("--idle-timeout requires --keep", 0)
     end
-    if not argv[i] then
-        error("Expected a Lua script. See lua-debug cli --help", 0)
-    end
-    args.program = absolute(argv[i])
-    if not fs.is_regular_file(args.program) then
-        error("Script not found: " .. args.program, 0)
-    end
     if not fs.is_directory(args.cwd) then
         error("Directory not found: " .. args.cwd, 0)
     end
     args.workspaceFolder = args.cwd
+    if args.request == "attach" then
+        if argv[i] then error("Cannot use --attach with a script", 0) end
+        if args.luaVersion then error("Cannot use --attach with --lua", 0) end
+        return opts
+    end
+    if not argv[i] then
+        error("Expected a Lua script. See lua-debug cli --help", 0)
+    end
+    args.luaVersion = args.luaVersion or "lua54"
+    args.program = absolute(argv[i])
+    if not fs.is_regular_file(args.program) then
+        error("Script not found: " .. args.program, 0)
+    end
     args.arg = { table.unpack(argv, i + 1) }
     return opts
 end
@@ -164,7 +191,12 @@ local function editBreakpoint(s, location, command)
         end
     end
     local file, line = location:match("^(.+):(%d+)$")
+    if file and s.projectRoot then file = fs.path(s.projectRoot) / file end
     local path = file and absolute(file) or s.program
+    if not path then
+        path = s.frame and s.frame.source and s.frame.source.path
+        if not path then error("Expected FILE:N for an attached target without a current file", 0) end
+    end
     line = positive(line or location, "breakpoint line")
     local list = s.breaks[path] or {}
     s.breaks[path] = list
@@ -202,17 +234,19 @@ local function setBreakpoints(s, path)
     return result
 end
 
-local function launch(s, opts)
+local function start(s, opts)
     s.breaks = {}
     s.program = opts.args.program
+    if opts.args.request == "attach" then s.projectRoot = opts.args.cwd end
     for _, location in ipairs(opts.breaks) do
         editBreakpoint(s, location)
     end
-    s:launch(opts.args)
+    s:start(opts.args)
     for path in pairs(s.breaks) do
         setBreakpoints(s, path)
     end
     s:request("configurationDone", {})
+    s.configured = true
     return s:waitForStop()
 end
 
@@ -337,6 +371,18 @@ local function execute(s, name, arg)
         return { stackFrames = { table.unpack(frames, 1, math.min(count, #frames)) } }
     elseif name == "locals" then
         return locals(s, arg)
+    elseif name == "snapshot" or (name == "diff" and arg == "") then
+        if name == "diff" and s.snapshotThread ~= s.threadId then
+            error("Use snapshot first on this thread", 0)
+        end
+        local result = s:request("evaluate", {
+            expression = arg, frameId = s.frame.id, context = "lua-" .. name,
+        })
+        if name == "snapshot" then
+            s.snapshotThread, s.snapshotStopId = s.threadId, s.stopId
+            return { names = result.names }
+        end
+        return { fromStopId = s.snapshotStopId, changes = result.changes }
     elseif name == "eval" or name == "watch" or name == "unwatch" then
         if name ~= "unwatch" and arg == "" then
             error("Expected an expression", 0)
@@ -405,21 +451,21 @@ local function run(s, opts)
     local function respond(name, f, ...)
         s.deadline = time.monotonic() + opts.timeout
         local ok, result, code, close
-        if not s.exitCode then
+        if not s.finished then
             ok, result = pcall(f, s, ...)
             if ok and result.frame then
                 local available, src = pcall(readSource, s, 0)
                 if available and src then result.code = src.code end
             end
         end
-        if s.exitCode then
-            result = { success = s.exitCode == 0, event = "exited", exitCode = s.exitCode }
-            code, close = s.exitCode, true
+        if s.finished then
+            result = s.finished
+            code, close = result.exitCode or 0, true
         elseif not ok or s.timedOut then
             result = { success = false, message = s.timedOut and "Debugger timed out" or tostring(result) }
             if s.timedOut then
                 code, close = 124, true
-            elseif f == launch then
+            elseif f == start then
                 code, close = 1, true
             elseif batch then
                 code = 1
@@ -441,7 +487,7 @@ local function run(s, opts)
         return code, close
     end
     local code, close
-    if opts.args then code, close = respond("launch", launch, opts) end
+    if opts.args then code, close = respond(opts.args.request, start, opts) end
     while not code do
         local line
         if batch then
@@ -466,9 +512,10 @@ return function(argv)
     if argv[2] == "--host" then
         return require("frontend.cli.host").serve(run, argv[3])
     end
-    local ok, opts = pcall(parse, argv)
+    local options = { timeout = 10000, commands = {}, breaks = {} }
+    local ok, opts = pcall(parse, argv, options)
     if not ok then
-        emit { command = "launch", success = false, message = tostring(opts) }
+        emit { command = options.args.request, success = false, message = tostring(opts) }
         return 2
     end
     if not opts then
@@ -478,7 +525,7 @@ return function(argv)
     if opts.keep or opts.sessionId then
         local success, code = pcall(require("frontend.cli.host").client, opts, emit)
         if success then return code end
-        emit { command = opts.keep and "launch" or "session", success = false, message = tostring(code) }
+        emit { command = opts.args and opts.args.request or "session", success = false, message = tostring(code) }
         return 1
     end
     local s = newSession(emit)

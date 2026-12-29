@@ -58,7 +58,7 @@ local function launch(s, version, file, start, memoryEvents)
         assert(caps.supportsBreakpointLocationsRequest and caps.supportsSteppingGranularity)
         return caps
     end
-    s:launch {
+    s:start {
         request = "launch", type = "lua", console = "internalConsole",
         program = program, cwd = cwd, workspaceFolder = cwd,
         luaVersion = version, sourceCoding = "utf8",
@@ -140,6 +140,7 @@ local function test(s, version, output, start)
             { line = 3 },
             { line = 2, hitCondition = "== 2" },
             { line = 2, logMessage = "increment {n}" },
+            { line = 2, condition = "n > 0", hitCondition = ">= missing.count" },
         },
     }).breakpoints
     local pending = {}
@@ -182,15 +183,18 @@ for _, version in ipairs { ... } do
     fields:close()
     assert(ok, err)
     for _, start in ipairs { 21, 18 } do
-        local output = {}
+        local output, errors = {}, {}
         local s = newSession(function(msg)
             if msg.output then
                 output[#output + 1] = msg.output
+            elseif msg.event == "breakpoint" then
+                errors[#errors + 1] = msg.breakpoint
             end
         end)
         local ok, err = xpcall(test, debug.traceback, s, version, output, start)
         s:close()
         assert(ok, err)
+        assert(#errors == 1 and errors[1].line == 3 and errors[1].message:find("HitCondition Error", 1, true))
     end
     print(version, "DAP breakpoints passed")
 end

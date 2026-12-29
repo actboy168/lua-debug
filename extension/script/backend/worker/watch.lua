@@ -5,6 +5,7 @@ local luaver = require 'backend.worker.luaver'
 local ev = require 'backend.event'
 
 local watches = {}
+local snapshot
 local m = {}
 
 -- Bind the root once. Re-reading the slot in its original frame also works
@@ -66,33 +67,95 @@ local function equal(a, b)
     return a == b or (a ~= a and b ~= b) -- Two NaNs do not represent a change.
 end
 
-function m.add(depth, path)
+local function resolve(depth, func, path)
     local fields = {}
     for name in path:gmatch("[_%a][_%w]*") do
         fields[#fields + 1] = name
     end
     if #fields == 0 or table.concat(fields, ".") ~= path then
-        return false, "Expected a variable or field path, e.g. player.hp"
+        return nil, "Expected a variable or field path, e.g. player.hp"
     end
+    local root, isLocal = bind(depth, func, table.remove(fields, 1))
+    local w = { root = root, isLocal = isLocal, fields = fields }
+    w.kind, w.value = read(w, depth, func)
+    return w
+end
+
+function m.add(depth, path)
     local frame = rdebug.getinfo(depth, "f", {})
     if not frame then return false, "No such frame" end
-    local _, id = rdebug.value(frame.func)
-    local root, isLocal = bind(depth, frame.func, table.remove(fields, 1))
-    local w = {
-        host = hookmgr.gethost(),
-        level = hookmgr.stacklevel() - depth,
-        func = id,
-        root = root,
-        isLocal = isLocal,
-        fields = fields,
-    }
-    w.kind, w.value = read(w, depth, frame.func)
+    local w, err = resolve(depth, frame.func, path)
+    if not w then return false, err end
     if not w.kind then return false, "Cannot read " .. path end
+    w.host = hookmgr.gethost()
+    w.level = hookmgr.stacklevel() - depth
+    w.func = select(2, rdebug.value(frame.func))
     local info = rdebug.getinfo(0, "Sl", {})
     w.src, w.line = source.create(info.source), info.currentline
     watches[path] = w
     hookmgr.watch_open(true)
     return true, { expression = path, type = w.kind, result = display(w.kind, w.value) }
+end
+
+-- Capture values, never references to slots that can be reused after a resume.
+local function capture(depth, paths, comparing)
+    local values = {}
+    if paths == "" then
+        for i = 1, math.maxinteger do
+            local name, v = rdebug.getlocalv(depth, i)
+            if not name then break end
+            if name:sub(1, 1) ~= "(" then
+                -- A later slot shadows an earlier local of the same name.
+                local kind, value = rdebug.value(v)
+                values[name] = { kind = kind, value = value }
+            end
+        end
+    else
+        local frame = rdebug.getinfo(depth, "f", {})
+        if not frame then return nil, "No such frame" end
+        for path in paths:gmatch("%S+") do
+            local w, err = resolve(depth, frame.func, path)
+            if not w then return nil, err end
+            -- A valid path can lose its parent table between stops.
+            if not w.kind and not comparing then return nil, "Cannot read " .. path end
+            values[path] = { kind = w.kind or "nil", value = w.value }
+        end
+    end
+    return values
+end
+
+function m.snapshot(depth, paths)
+    local values, err = capture(depth, paths)
+    if not values then return false, err end
+    local names = {}
+    for name in pairs(values) do names[#names + 1] = name end
+    table.sort(names)
+    snapshot = { paths = paths, values = values }
+    return true, { names = names }
+end
+
+function m.diff(depth)
+    if not snapshot then return false, "Use snapshot first" end
+    local values, err = capture(depth, snapshot.paths, true)
+    if not values then return false, err end
+    local changes = {}
+    local function change(name, old, new)
+        changes[#changes + 1] = {
+            name = name,
+            oldType = old and old.kind, oldValue = old and display(old.kind, old.value),
+            newType = new and new.kind, newValue = new and display(new.kind, new.value),
+        }
+    end
+    for name, old in pairs(snapshot.values) do
+        local new = values[name]
+        if not new or old.kind ~= new.kind or not equal(old.value, new.value) then
+            change(name, old, new)
+        end
+        values[name] = nil
+    end
+    for name, new in pairs(values) do change(name, nil, new) end
+    table.sort(changes, function(a, b) return a.name < b.name end)
+    return true, { changes = changes }
 end
 
 function m.remove(path)
@@ -113,6 +176,7 @@ end
 
 function m.sample(src, line)
     local host, level = hookmgr.gethost(), hookmgr.stacklevel()
+    local caller
     for path, w in pairs(watches) do
         if host ~= w.host then goto continue end
         local depth = level - w.level
@@ -129,7 +193,6 @@ function m.sample(src, line)
         end
         if kind and (kind ~= w.kind or not equal(value, w.value)) then
             local before, after = display(w.kind, w.value), display(kind, value)
-            m.pending = true
             ev.emit('output', {
                 category = 'console',
                 output = ("%s: %s -> %s\n"):format(path, before, after),
@@ -144,6 +207,12 @@ function m.sample(src, line)
         elseif src then
             -- A Lua line hook runs before the instruction at this line.
             w.src, w.line = src, line
+        else
+            -- The caller can assign the result before its next line hook.
+            caller = caller or rdebug.getinfo(1, "Sl", {})
+            if caller and caller.currentline > 0 then
+                w.src, w.line = source.create(caller.source), caller.currentline
+            end
         end
         ::continue::
     end
@@ -153,7 +222,7 @@ end
 ev.on('terminated', function()
     if m.active() then hookmgr.watch_open(false) end
     watches = {}
-    m.pending = false
+    snapshot = nil
 end)
 
 return m

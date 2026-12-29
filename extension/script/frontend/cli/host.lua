@@ -67,10 +67,11 @@ local function serve(s, listener, run)
     local deadline = time.monotonic() + 5000
     listener.event_close(function() s.clientConnected = false end)
 
-    -- Drain both pipes while 'run' is in progress even without a client.
+    -- Drain output and events during 'run' even without a client.
     local pending, bytes, dropped = {}, 0, 0
     function s.emit(msg)
         local size = #(msg.output or "") + #(msg.oldValue or "") + #(msg.newValue or "")
+            + #(msg.breakpoint and msg.breakpoint.message or "")
         if s.clientConnected then
             listener.sendmsg(msg)
         elseif msg.command then
@@ -93,7 +94,7 @@ local function serve(s, listener, run)
             for _, msg in ipairs(pending) do listener.sendmsg(msg) end
             if dropped > 0 then listener.sendmsg { event = "outputTruncated", droppedEvents = dropped } end
             pending, bytes, dropped = {}, 0, 0
-            if not s.process then
+            if not s.socket then
                 assert(req.args and req.keep)
                 idle = req.idleTimeout or 600000
             else
@@ -107,12 +108,12 @@ local function serve(s, listener, run)
             deadline = time.monotonic() + idle
         else
             local timeout = math.min(1000, math.max(0, deadline - time.monotonic()))
-            if not s.process or s.exitCode then
+            if not s.socket or s.finished then
                 listener.update(timeout)
             else
                 -- The CLI socket and the DAP socket share the bee.async loop.
-                local ok, err = pcall(s.poll, s, (s.stop or s.pendingStop) and timeout or 10)
-                if not ok and not s.exitCode then error(err, 0) end
+                local ok, err = pcall(s.poll, s, (not s.process or s.stop or s.pendingStop) and timeout or 10)
+                if not ok and not s.finished then error(err, 0) end
             end
         end
     end

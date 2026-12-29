@@ -32,6 +32,8 @@ local function processMessage(self, msg)
         return msg
     elseif msg.event == "stopped" then
         self.pendingStop = msg.body
+    elseif msg.event == "terminated" then
+        self.dapActive = false
     elseif msg.event == "output" then
         local data = msg.body.data
         if type(data) == "table" and data.event == "watch" then
@@ -49,8 +51,11 @@ local function processMessage(self, msg)
             bp.line = changed.line or bp.requestedLine
             bp.message = changed.message
         end
-        if not changed.verified then
-            self.emit { event = "breakpoint", breakpoint = bp or changed }
+        if not changed.verified or changed.message then
+            -- A kept session can queue the error until after the next hit.
+            local snapshot = {}
+            for k, v in pairs(bp or changed) do snapshot[k] = v end
+            self.emit { event = "breakpoint", breakpoint = snapshot }
         end
     end
 end
@@ -64,13 +69,25 @@ function session:poll(timeout)
     if msg then
         return processMessage(self, msg)
     end
+    if not self.process then
+        if self.dapActive == false then
+            -- The attached program owns its process and exit status.
+            if self.configured then
+                self.finished = { success = true, event = "terminated" }
+            end
+            error("Debug connection closed", 0)
+        end
+        self.socket.update(timeout or math.max(0, self.deadline - time.monotonic()))
+        return
+    end
     local running = self.process:is_running()
     local stdout = readOutput(self, "stdout")
     local stderr = readOutput(self, "stderr")
-    -- A final event can span several socket reads after the process exits.
-    -- Launch failures before initialize have no connected socket to drain.
-    if not running and not stdout and not stderr and not self.connected then
-        self.exitCode = assert(self.process:wait())
+    -- Final events can span several reads. Once terminated arrives, only
+    -- the process and its output pipes need to finish.
+    if not running and not stdout and not stderr and not self.dapActive then
+        local code = assert(self.process:wait())
+        self.finished = { success = code == 0, event = "exited", exitCode = code }
         error("Debuggee exited", 0)
     end
     self.socket.update((stdout or stderr) and 0 or timeout or 10)
@@ -178,8 +195,7 @@ local function processArgs(args, root)
     return setmetatable({ program = wrapper, arg = argv }, { __index = args })
 end
 
-function session:launch(args)
-    require("frontend.platform_os").init(args)
+local function launch(self, args)
     local root = sys.exe_path():parent_path():parent_path()
     local pid = sp.get_id()
     local name = "luadbg_" .. pid
@@ -198,6 +214,18 @@ function session:launch(args)
     self.socketPath = fs.temp_directory_path() / name
     process.stdout:setvbuf "no"
     process.stderr:setvbuf "no"
+end
+
+function session:start(args)
+    require("frontend.platform_os").init(args)
+    if args.request == "attach" then
+        -- Skip dbg:event("wait") in the target's copy of debugger.lua.
+        args.skipFiles = { "${debugger}" }
+        self.socket = socket("connect:" .. args.address)
+    else
+        launch(self, args)
+    end
+    self.socket.event_close(function() self.dapActive = false end)
     self:request("initialize", {
         adapterID = "lua",
         clientID = "lua-debug-cli",
@@ -205,21 +233,23 @@ function session:launch(args)
         columnsStartAt1 = true,
         pathFormat = "path",
     })
-    self.connected = true
-    self.socket.event_close(function() self.connected = false end)
-    self:request("launch", args)
+    self.dapActive = true
+    self:request(args.request, args)
     self:request("setExceptionBreakpoints", { filters = { "native", "panic" } })
 end
 
 function session:close()
     local process = self.process
     if not process then
+        if self.dapActive then
+            self:send("disconnect", { terminateDebuggee = false })
+        end
         if self.socket then
             self.socket.closeall()
         end
         return
     end
-    if not self.exitCode then
+    if not self.finished then
         if self.threadId and not self.timedOut and process:is_running() then
             self:send("disconnect", { terminateDebuggee = true })
             local deadline = time.monotonic() + 200
