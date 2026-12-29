@@ -10,7 +10,7 @@ function createDebugAdapterDescriptor(session, executable) {
     let ROOT = extension.extensionDirectory
     let EXE = os.platform() == "win32" ? ".exe" : ""
     let runtime = path.join(ROOT, 'bin', 'lua-debug' + EXE)
-    return new vscode.DebugAdapterExecutable(runtime);
+    return new vscode.DebugAdapterExecutable(runtime, ["dap"]);
 }
 
 exports.createDebugAdapterDescriptor = createDebugAdapterDescriptor;

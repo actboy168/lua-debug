@@ -14,7 +14,7 @@ end
 
 local function start(id)
     local args = {
-        require("bee.sys").exe_path(), "cli", "--host", id,
+        require("bee.sys").exe_path(), "--host", id,
         detached = true, hideWindow = true,
     }
     -- On Windows any redirection enables handle inheritance, which keeps the

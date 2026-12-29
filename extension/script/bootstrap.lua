@@ -4,26 +4,14 @@ local root; do
 end
 package.path = root.."/script/?.lua"
 
--- Keep script arguments (including -e and empty strings) intact for the CLI.
-if arg[1] == "cli" then
-    os.exit(require("frontend.cli")(arg), true)
+-- The development launcher prepends -e and an empty program name.
+-- Everything after the subcommand belongs to the CLI or to the Lua script.
+if arg[1] == "-e" then
+    local expr = assert(arg[2], "'-e' needs argument")
+    assert(load(expr, "=(command line)"))()
+    table.remove(arg, 1)
+    table.remove(arg, 1)
+    if arg[1] == "" then table.remove(arg, 1) end
 end
 
-for i = 1, #arg do
-    if arg[i] == '-e' then
-        local expr = assert(arg[i + 1], "'-e' needs argument")
-        assert(load(expr, "=(command line)"))()
-        table.remove(arg, i + 1)
-        table.remove(arg, i)
-        break
-    end
-end
-
-for i = #arg, 1, -1 do
-    if arg[i] == '' then
-        table.remove(arg, i)
-    end
-end
-
-local func = assert(loadfile(root.."/script/frontend/main.lua"))
-func(arg[1])
+os.exit(require("frontend.cli")(arg), true)

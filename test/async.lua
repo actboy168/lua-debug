@@ -63,6 +63,44 @@ local function address(protocol, host)
     return (protocol == "tcp" and "%s:%d" or "[%s]:%d"):format(host, port)
 end
 
+-- Exercise both public adapter entry points, including the first framed reply.
+local function dap(port)
+    local sp = require 'bee.subprocess'
+    local child <close> = assert(sp.spawn {
+        require("bee.sys").exe_path(), "dap", port,
+        stdin = true, stdout = true, hideWindow = true,
+    })
+    local request = { type = "request", seq = 1, command = "initialize", arguments = { adapterID = "lua" } }
+    local ok, err = pcall(function()
+        local reply
+        if port then
+            local client = open("connect:127.0.0.1:" .. port)
+            client.sendmsg(request)
+            reply = await(client.recvmsg)
+            client.closeall()
+        else
+            if require("bee.platform").os == "windows" then
+                local windows = require 'bee.windows'
+                assert(windows.filemode(child.stdin, "b"))
+                assert(windows.filemode(child.stdout, "b"))
+            end
+            child.stdin:write(protocol.send(request, {}))
+            child.stdin:flush()
+            -- Keep unread bytes visible to sp.peek across partial reads.
+            child.stdout:setvbuf "no"
+            local state = {}
+            reply = await(function()
+                local n = sp.peek(child.stdout)
+                if n and n > 0 then return protocol.recv(child.stdout:read(n), state) end
+            end)
+        end
+        assert(reply.success and reply.command == "initialize" and reply.request_seq == 1)
+    end)
+    if child:is_running() then child:kill(9) end
+    child:wait()
+    assert(ok, err)
+end
+
 local function exchange(server, client)
     -- Both launch directions queue messages before the handshake completes.
     client.sendmsg { seq = 1 }
@@ -219,6 +257,8 @@ end
 if require("bee.platform").os == "windows" then
     stdioPackets()
 end
+dap()
+dap(address("tcp", "127.0.0.1"):match(":(%d+)$"))
 unix()
 tcp(address("tcp", "127.0.0.1"))
 tcp(address("tcp6", "::1"))

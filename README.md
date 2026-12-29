@@ -53,20 +53,29 @@ luamake -mode release
 
 ## Command-line debugging
 
-After building, run the debugger directly from the repository root.
+Run the debugger from a built checkout. On Windows, use `publish\bin\lua-debug.exe`.
 
 ```sh
-publish/bin/lua-debug cli --break 3 -c locals -c "eval x + y" -c continue test/cli/target.lua demo
+publish/bin/lua-debug launch --break 3 test/cli/target.lua demo
 ```
 
-On Windows, use `publish\bin\lua-debug.exe`. To debug across shell commands,
-launch with `--keep`, then pass the returned `sessionId` to
-`lua-debug cli --session ID -c locals`. End the session with `-c quit`.
-For a single interactive process, omit `--keep` and `-c` and send one command
-per line on stdin. The CLI writes JSON Lines to stdout, including the
-script's output and exit code. Run `lua-debug cli --help` for the command
-list or see the [lua-debug skill](skills/lua-debug/SKILL.md) for a debugging
-workflow across shell calls.
+Copy the `sessionId` from the JSON Lines output and replace `ID` in the following commands.
+
+```sh
+publish/bin/lua-debug locals ID
+publish/bin/lua-debug eval ID "x + y"
+publish/bin/lua-debug continue ID
+```
+
+Use `lua-debug quit ID` to close a session early. For a single invocation, use
+`lua-debug launch --break 3 -c locals -c continue test/cli/target.lua demo`.
+For an interactive session, use `lua-debug launch --interactive SCRIPT`.
+
+Run `lua-debug help` or `lua-debug help attach` for command usage. See the
+[lua-debug skill](skills/lua-debug/SKILL.md) for the debugging workflow.
+
+Editors can start the Debug Adapter Protocol (DAP) server with `lua-debug dap`
+over stdio or `lua-debug dap 4711` over TCP on `127.0.0.1:4711`.
 
 ## Install to VSCode
 

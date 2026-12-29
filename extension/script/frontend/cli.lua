@@ -4,34 +4,7 @@ local time = require 'bee.time'
 local json = require 'common.json'
 local newSession = require 'frontend.cli.session'
 local readSource = require 'frontend.cli.source'
-
-local usage = [[
-Usage: lua-debug cli [options] SCRIPT [ARG ...]
-       lua-debug cli --attach ADDRESS [options]
-       lua-debug cli --session ID [--timeout MS] [-c COMMAND ...]
-  --attach ADDRESS   Connect to a Lua debugger at IP:PORT, [IPv6]:PORT or @PATH
-  --lua VERSION      lua51, lua52, lua53, lua54 (default), lua55, luajit, lua-latest
-  --cwd DIR          Script working directory or local project root for --attach
-  --break LOCATION   Run to a breakpoint (repeatable, e.g. "file.lua:5 if x > 2")
-  --run              Skip the entry stop
-  --timeout MS       Max time per command (default 10000)
-  --keep             Keep the debugger alive between invocations
-  --idle-timeout MS  Close an idle kept session (default 600000)
-  --session ID       Send commands to a kept session (default: status)
-  -c COMMAND         Run a command (repeatable)
-
-Without -c or --keep, a new session reads commands from stdin. Results are JSON Lines.
-With --attach, use --break FILE:N before the first stop. Quit detaches and resumes Lua.
-Commands: status, break [FILE:]N [if EXPR], logpoint [FILE:]N MESSAGE, clear [FILE:]N,
-          breakpoints, locations FIRST [LAST], continue, next, step, out, stack [N],
-          frame N (1-based), source [N], locals [--names | NAME ...], scopes,
-          variables REF [START COUNT], variables REF named START COUNT [TEXT],
-          eval EXPR, snapshot [PATH ...], diff, watch PATH, unwatch [PATH], exception, quit
-Variable pages use zero-based starts. TEXT matches part of a field name literally.
-Watch a variable or dotted field (e.g. player.hp) at Lua line boundaries.
-Snapshot saves named paths or all visible locals. Diff compares the selected frame to that snapshot.
-Kept sessions also support run, pause, wait.
-]]
+local help = require 'frontend.cli.help'
 
 local function emit(value)
     local data = json.encode(value)
@@ -76,45 +49,79 @@ local function attachAddress(address)
             if endpoint(ipv6 and "inet6" or "inet", ipv6 or ip, port) then return address end
         end
     end
-    error("Expected --attach IP:PORT, [IPv6]:PORT or @PATH", 0)
+    error("Expected IP:PORT, [IPv6]:PORT or @PATH", 0)
+end
+
+local function sessionCommands(argv, i, opts)
+    if opts.command == "batch" then
+        if not argv[i] then error("Expected at least one command for batch", 0) end
+        for j = i, #argv do
+            if not argv[j]:find("%S") then error("Empty batch command", 0) end
+            opts.commands[#opts.commands + 1] = argv[j]
+        end
+    else
+        opts.commands[1] = opts.command .. " " .. table.concat(argv, " ", i)
+    end
 end
 
 local function parse(argv, opts)
-    local args = {
-        request = "launch",
-        type = "lua",
-        stopOnEntry = true,
-        -- The bundled Windows interpreters read filenames through the CRT.
-        sourceCoding = platform.os == "windows" and "ansi" or "utf8",
-        console = "internalConsole",
-        cwd = fs.current_path():string(),
-        outputCapture = {},
-    }
-    opts.args = args
+    local command = opts.command
+    if command == "help" or command == "--help" or command == "-h" then
+        if argv[3] then error("Expected help [COMMAND]", 0) end
+        local topic = argv[2] or "help"
+        return help[topic] or error("Unknown command " .. topic, 0)
+    end
+    if not help[command] then error("Unknown command " .. command .. ". See lua-debug help", 0) end
+    if argv[2] == "--help" or argv[2] == "-h" then return help[command] end
+    if command == "dap" then
+        if argv[3] then error("Expected dap [PORT]", 0) end
+        if argv[2] then
+            local port = argv[2]:match("^%d+$") and tonumber(argv[2])
+            if not port or port < 1 or port > 65535 then error("Expected a port from 1 to 65535", 0) end
+            opts.port = port
+        end
+        return
+    end
     local i = 2
-    local launchOption
-    while argv[i] and argv[i]:sub(1, 1) == "-" do
-        local option = argv[i]
+    local args, interactive, address
+    if command == "launch" or command == "attach" then
+        args = {
+            request = command,
+            type = "lua",
+            stopOnEntry = true,
+            -- The bundled Windows interpreters read filenames through the CRT.
+            sourceCoding = platform.os == "windows" and "ansi" or "utf8",
+            console = "internalConsole",
+            cwd = fs.current_path():string(),
+            outputCapture = {},
+        }
+        opts.args = args
+    else
+        local id = argv[i]
+        if not id then error("Expected a session ID. See lua-debug help " .. command, 0) end
+        if #id ~= 16 or not id:match("^[a-f0-9]+$") then error("Invalid session ID", 0) end
+        opts.sessionId = id
         i = i + 1
+    end
+    while argv[i] do
+        local option = argv[i]
         local function value()
+            i = i + 1
             if not argv[i] or argv[i] == "" then
                 error("Missing argument for " .. option, 0)
             end
+            return argv[i]
+        end
+        if option == "--help" or option == "-h" then
+            return help[command]
+        elseif option == "--timeout" then
+            opts.timeout = positive(value(), "timeout")
+        elseif option == "--" then
             i = i + 1
-            return argv[i - 1]
-        end
-        if option ~= "--session" and option ~= "--timeout" and option ~= "-c" then
-            launchOption = option
-        end
-        if option == "--" then
             break
-        elseif option == "--help" or option == "-h" then
-            return
-        elseif option == "--attach" then
-            args.request = "attach"
-            if args.address then error("Duplicate --attach", 0) end
-            args.address = attachAddress(value())
-        elseif option == "--lua" then
+        elseif not args then
+            break
+        elseif option == "--lua" and command == "launch" then
             local v = value()
             if not v:match("^lua5[1-5]$") and v ~= "luajit" and v ~= "lua-latest" then
                 error("Unknown Lua version " .. v, 0)
@@ -122,18 +129,12 @@ local function parse(argv, opts)
             args.luaVersion = v
         elseif option == "--cwd" then
             args.cwd = absolute(value())
-        elseif option == "--timeout" then
-            opts.timeout = positive(value(), "timeout")
+        elseif option == "--interactive" then
+            interactive = true
         elseif option == "--keep" then
             opts.keep = true
         elseif option == "--idle-timeout" then
             opts.idleTimeout = positive(value(), "idle timeout")
-        elseif option == "--session" then
-            if opts.sessionId then error("Duplicate --session", 0) end
-            opts.sessionId = value()
-            if #opts.sessionId ~= 16 or not opts.sessionId:match("^[a-f0-9]+$") then
-                error("Invalid session ID", 0)
-            end
         elseif option == "--break" then
             opts.breaks[#opts.breaks + 1] = value()
             args.stopOnEntry = false
@@ -141,40 +142,44 @@ local function parse(argv, opts)
             args.stopOnEntry = false
         elseif option == "-c" then
             opts.commands[#opts.commands + 1] = value()
+        elseif option:sub(1, 1) == "-" then
+            error("Unknown option " .. option .. " for " .. command, 0)
+        elseif command == "attach" and not address then
+            address = option
         else
-            error("Unknown option " .. option, 0)
+            -- All arguments after SCRIPT belong to the target, including -e and empty strings.
+            break
         end
+        i = i + 1
     end
-    if opts.sessionId then
-        if launchOption or argv[i] then
-            error("Cannot use --session with " .. (launchOption or "a script"), 0)
-        end
-        opts.args = nil
-        if #opts.commands == 0 then opts.commands[1] = "status" end
-        return opts
+    if opts.sessionId then return sessionCommands(argv, i, opts) end
+    if interactive and (opts.keep or #opts.commands > 0) then
+        error("Cannot use --interactive with --keep or -c", 0)
     end
+    opts.keep = opts.keep or (not interactive and #opts.commands == 0)
     if opts.idleTimeout and not opts.keep then
-        error("--idle-timeout requires --keep", 0)
+        error("--idle-timeout requires a kept session", 0)
     end
     if not fs.is_directory(args.cwd) then
         error("Directory not found: " .. args.cwd, 0)
     end
     args.workspaceFolder = args.cwd
-    if args.request == "attach" then
-        if argv[i] then error("Cannot use --attach with a script", 0) end
-        if args.luaVersion then error("Cannot use --attach with --lua", 0) end
-        return opts
+    if command == "attach" then
+        if not address then
+            address = argv[i]
+            i = i + 1
+        end
+        if not address or argv[i] then error("Expected attach [options] ADDRESS", 0) end
+        args.address = attachAddress(address)
+        return
     end
-    if not argv[i] then
-        error("Expected a Lua script. See lua-debug cli --help", 0)
-    end
+    if not argv[i] then error("Expected a Lua script. See lua-debug help launch", 0) end
     args.luaVersion = args.luaVersion or "lua54"
     args.program = absolute(argv[i])
     if not fs.is_regular_file(args.program) then
         error("Script not found: " .. args.program, 0)
     end
     args.arg = { table.unpack(argv, i + 1) }
-    return opts
 end
 
 local function editBreakpoint(s, location, command)
@@ -509,30 +514,33 @@ end
 
 return function(argv)
     io.stdout:setvbuf "no"
-    if argv[2] == "--host" then
-        return require("frontend.cli.host").serve(run, argv[3])
+    if argv[1] == "--host" then
+        return require("frontend.cli.host").serve(run, argv[2])
     end
-    local options = { timeout = 10000, commands = {}, breaks = {} }
-    local ok, opts = pcall(parse, argv, options)
+    local opts = { command = argv[1] or "help", commands = {}, breaks = {}, timeout = 10000 }
+    local ok, usage = pcall(parse, argv, opts)
     if not ok then
-        emit { command = options.args.request, success = false, message = tostring(opts) }
+        emit { command = opts.command, success = false, message = tostring(usage) }
         return 2
     end
-    if not opts then
+    if usage then
         io.write(usage)
         return 0
+    end
+    if opts.command == "dap" then
+        return require("frontend.main")(opts.port)
     end
     if opts.keep or opts.sessionId then
         local success, code = pcall(require("frontend.cli.host").client, opts, emit)
         if success then return code end
-        emit { command = opts.args and opts.args.request or "session", success = false, message = tostring(code) }
+        emit { command = opts.command, success = false, message = tostring(code) }
         return 1
     end
     local s = newSession(emit)
     local success, code = pcall(run, s, opts)
     s:close()
     if not success then
-        emit { success = false, message = tostring(code) }
+        emit { command = opts.command, success = false, message = tostring(code) }
         return 1
     end
     return code
