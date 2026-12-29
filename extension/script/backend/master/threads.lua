@@ -16,7 +16,12 @@ end
 
 function CMD.eventStop(w, req)
     req.threadId = w
+    ev.emit('stopped', w)
     event.stopped(req)
+end
+
+function CMD.eventCapabilities(_, req)
+    event.capabilities(req)
 end
 
 function CMD.eventBreakpoint(_, req)
@@ -35,6 +40,20 @@ end
 
 function CMD.breakpointLocations(w, req)
     ev.emit('breakpointLocations', w, req)
+end
+
+function CMD.dataBreakpointInfo(w, req)
+    local body = req.body
+    if body.dataId then
+        body.dataId = ("data_%dx%d"):format(w, body.dataId)
+    else
+        body.dataId = require('common.json').null
+    end
+    response.success(req, body)
+end
+
+function CMD.setDataBreakpoints(w, req)
+    ev.emit('setDataBreakpoints', w, req)
 end
 
 function CMD.eventOutput(w, req)

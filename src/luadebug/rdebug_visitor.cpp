@@ -1036,6 +1036,10 @@ namespace luadebug::visitor {
         }
         int pc = (int)(ci->u.l.savedpc - p->code) - 1;
         luadbg_pushinteger(L, pc);
+        if (pc >= 0 && pc < p->sizecode) {
+            luadbg_pushinteger(L, (uint32_t)p->code[pc]);
+            return 2;
+        }
         return 1;
     }
 

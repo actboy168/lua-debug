@@ -14,6 +14,9 @@
 
 #if LUA_VERSION_NUM >= 502
 #    include <lstate.h>
+#    if LUA_VERSION_NUM >= 503
+#        include <lopcodes.h>
+#    endif
 #    if LUA_VERSION_NUM >= 504
 #        define LUA_STKID(s) s.p
 #    else
@@ -107,6 +110,32 @@ struct hookmgr {
     bpmap break_proto;
     int break_mask = 0;
     int watch_mask = 0;
+
+#if LUA_VERSION_NUM >= 503
+    // First watched register at or above each possible destination.
+    int next_watched[MAXARG_A + 1];
+    bool watch_pending = true;
+
+    bool may_write_watch(Instruction i) const {
+        const auto op = GET_OPCODE(i);
+        if (op == OP_JMP || op == OP_TEST) {
+            return false;
+        }
+        const int a = GETARG_A(i);
+        if (op == OP_LOADNIL) {
+            return next_watched[a] <= a + GETARG_B(i);
+        }
+        if (op == OP_FORPREP || op == OP_FORLOOP) {
+            return next_watched[a] <= a + 3;
+        }
+        // Moves, loads and binary arithmetic write A. A metamethod call
+        // forces a check at the call boundary.
+        if (op <= OP_GETUPVAL || (op > OP_SELF && op <= OP_SHR) || op == OP_NOT || op == OP_TESTSET) {
+            return next_watched[a] == a;
+        }
+        return true;
+    }
+#endif
 
     void break_add(lua_State* hL, Proto* p) {
         break_proto.set(p, bpmap::status::Break);
@@ -384,6 +413,11 @@ struct hookmgr {
     bool last_hook_call_in_c = false;
 #endif
     void full_hook(lua_State* hL, lua_Debug* ar) {
+#if LUA_VERSION_NUM >= 503
+        if (ar->event != LUA_HOOKCOUNT && ar->event != LUA_HOOKLINE) {
+            watch_pending = true;
+        }
+#endif
         switch (ar->event) {
         case LUA_HOOKLINE:
 #ifdef LUAJIT_VERSION
@@ -463,6 +497,17 @@ struct hookmgr {
             }
 #endif
             update_hook(hL);
+#if LUA_VERSION_NUM >= 503
+            if (watch_mask & LUA_MASKCOUNT) {
+                // Count hooks run before execution. Check after a possible write,
+                // and before one in case a new local is about to reuse the slot.
+                const bool pending = watch_pending;
+                watch_pending      = may_write_watch(ar->i_ci->u.l.savedpc[-1]);
+                if (!pending && !watch_pending && !((instbreak_mask | step_mask) & LUA_MASKCOUNT)) {
+                    return;
+                }
+            }
+#endif
             break;
 #if defined(LUA_HOOKEXCEPTION)
         case LUA_HOOKEXCEPTION:
@@ -698,6 +743,21 @@ static int watch_open(luadbg_State* L) {
     // Keep line events inside callees even when stepping over or out.
     auto* self       = hookmgr::get_self(L);
     self->watch_mask = luadbg_toboolean(L, 1) ? LUA_MASKLINE | LUA_MASKRET : 0;
+#if LUA_VERSION_NUM >= 503
+    if (luadbg_istable(L, 2)) {
+        int next = MAXARG_A + 1;
+        for (int a = MAXARG_A; a >= 0; --a) {
+            luadbg_rawgeti(L, 2, a + 1);  // Lua local slots are 1-based.
+            if (luadbg_toboolean(L, -1)) {
+                next = a;
+            }
+            luadbg_pop(L, 1);
+            self->next_watched[a] = next;
+        }
+        self->watch_pending = true;
+        self->watch_mask |= LUA_MASKCOUNT | LUA_MASKCALL | LUA_MASKRET;
+    }
+#endif
     self->updatehookmask(luadebug::debughost::get(L));
     return 0;
 }

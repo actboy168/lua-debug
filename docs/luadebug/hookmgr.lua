@@ -76,10 +76,11 @@ function hookmgr.break_closeline()
 end
 
 ---
----@param enable boolean
----跟踪变量时，在单步跳过的函数内也触发行事件。
+---@param enable boolean 按行监视
+---@param slots? table<integer, boolean> 数据断点监视的局部变量槽位，空表表示只监视非局部变量
+---在单步跳过的函数内也检查变量变化。
 ---
-function hookmgr.watch_open(enable)
+function hookmgr.watch_open(enable, slots)
 end
 
 ---

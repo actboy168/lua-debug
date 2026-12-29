@@ -599,6 +599,12 @@ local function varGetValue(context, allow_lazy, v)
     return ("%s: %s"):format(type, value), type
 end
 
+-- Keep the owning coroutine, stack depth and scope when expanding children.
+local function bindFrame(var, frame)
+    if var.variablesReference then varPool[var.variablesReference].frame = frame end
+    if var.memoryReference then memoryRefPool[var.memoryReference].frame = frame end
+end
+
 local function varCreateReference(value, evaluateName, presentationHint, context, allow_lazy)
     local valuestr, type, lazy = varGetValue(context, allow_lazy, value)
     if lazy == nil then
@@ -617,6 +623,7 @@ local function varCreateReference(value, evaluateName, presentationHint, context
         memoryRefPool[#memoryRefPool + 1] = {
             type = type,
             value = value,
+            eval = evaluateName,
         }
         result.memoryReference = #memoryRefPool
     end
@@ -721,6 +728,7 @@ local function varCreate(t)
         t.evaluateName = nil
     end
     local var = varCreateReference(t.value, t.evaluateName, t.presentationHint or {}, "variables", true)
+    bindFrame(var, t.varRef.frame)
     var.name = name
     var.evaluateName = t.evaluateName
     vars[#vars + 1] = var
@@ -1308,6 +1316,7 @@ end
 local function extandValue(varRef, filter, start, count, match)
     if varRef.lazy then
         local var = varCreateReference(varRef.v, varRef.eval, {}, varRef.context, false)
+        bindFrame(var, varRef.frame)
         return { var }
     end
     if varRef.special then
@@ -1370,7 +1379,9 @@ end
 
 local m = {}
 
-function m.scopes(frameId)
+m.bindFrame = bindFrame
+
+function m.scopes(frameId, frame)
     local scopes = {}
     varCreateScopes(frameId, scopes, "Parameter", false)
     varCreateScopes(frameId, scopes, "Local", false)
@@ -1380,7 +1391,31 @@ function m.scopes(frameId)
     end
     varCreateScopes(frameId, scopes, "Global", true)
     varCreateScopes(frameId, scopes, "Standard", true)
+    for _, scope in ipairs(scopes) do
+        bindFrame(scope, { id = frame, scope = scope.name })
+    end
     return scopes
+end
+
+function m.dataTarget(pkg)
+    if pkg.memory then
+        local ref = memoryRefPool[pkg.memory]
+        if ref then return ref.eval, ref.frame end
+    elseif pkg.valueId then
+        local ref = varPool[pkg.valueId]
+        if not ref or not ref.frame then return end
+        local child = ref.extand and ref.extand[pkg.name]
+        if child then return child.evaluateName, ref.frame end
+        -- The client can name a child without first requesting its value.
+        if type(pkg.name) == "string" and pkg.name:match("^[_%a][_%w]*$") then
+            if ref.eval then return ref.eval .. "." .. pkg.name, ref.frame end
+            if ref.special == "Local" or ref.special == "Parameter" or ref.special == "Upvalue" then
+                return pkg.name, ref.frame
+            end
+        end
+    else
+        return pkg.name, { id = pkg.frameId }
+    end
 end
 
 function m.extand(request)
@@ -1392,7 +1427,7 @@ function m.extand(request)
     -- own indexed container so mixed tables keep their normal array indices.
     if request.groupNamed and varRef.named and varRef.named > 1000 then
         varPool[#varPool + 1] = {
-            v = varRef.v, eval = varRef.eval, special = varRef.special, fieldsOnly = true,
+            v = varRef.v, eval = varRef.eval, frame = varRef.frame, special = varRef.special, fieldsOnly = true,
         }
         return { {
             name = "[fields]",
@@ -1432,39 +1467,21 @@ function m.readMemory(memoryReference, offset, count)
     if not memoryRef then
         return nil, 'Error memoryReference'
     end
-    offset = offset or 0
+    local slice
     if memoryRef.type == "string" then
         local str = rawToString(memoryRef.value)
-        local slice = str:sub(offset + 1, offset + count)
-        if not slice then
-            return {
-                address = tostring(offset),
-                unreadableBytes = count,
-            }
-        end
-        updateRange(memoryRef, offset, #slice)
-        return {
-            address = tostring(offset),
-            unreadableBytes = count - #slice,
-            data = base64.encode(slice),
-        }
+        slice = str:sub(offset + 1, offset + count)
     elseif memoryRef.type == "userdata" then
-        local slice = rdebug.udread(memoryRef.value, offset, count)
-        if not slice then
-            return {
-                address = tostring(offset),
-                unreadableBytes = count,
-            }
-        end
-        updateRange(memoryRef, offset, #slice)
-        return {
-            address = tostring(offset),
-            unreadableBytes = count - #slice,
-            data = base64.encode(slice),
-        }
+        slice = rdebug.udread(memoryRef.value, offset, count)
     else
         return nil, "Unknown memory type"
     end
+    if not slice then return { unreadableBytes = count } end
+    updateRange(memoryRef, offset, #slice)
+    return {
+        unreadableBytes = count - #slice,
+        data = base64.encode(slice),
+    }
 end
 
 function m.writeMemory(memoryReference, offset, data, allowPartial)

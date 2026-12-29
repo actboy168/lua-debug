@@ -111,20 +111,26 @@ local function setBreakPointUnverified(bp, errmsg)
     })
 end
 
-local function valid(bp)
+function m.conditionError(bp)
     if bp.condition then
         local ok, err = eval.verify(bp.condition)
         if not ok then
-            setBreakPointUnverified(bp, NormalizeErrorMessage("Condition Error", err))
-            return false
+            return NormalizeErrorMessage("Condition Error", err)
         end
     end
     if bp.hitCondition then
         local ok, err = eval.verify('0 '..bp.hitCondition)
         if not ok then
-            setBreakPointUnverified(bp, NormalizeErrorMessage("HitCondition Error", err))
-            return false
+            return NormalizeErrorMessage("HitCondition Error", err)
         end
+    end
+end
+
+local function valid(bp)
+    local err = m.conditionError(bp)
+    if err then
+        setBreakPointUnverified(bp, err)
+        return false
     end
     return true
 end

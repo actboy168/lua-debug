@@ -28,7 +28,7 @@
 | supportsTerminateThreadsRequest       |    🟩    |
 | supportsSetExpression                 |    🟩    |
 | supportsTerminateRequest              |    🟩    |
-| supportsDataBreakpoints               |    🟨    |
+| supportsDataBreakpoints               |    🟩    |
 | supportsReadMemoryRequest             |    🟩    |
 | supportsWriteMemoryRequest            |    🟩    |
 | supportsDisassembleRequest            |    🟩    |
@@ -39,7 +39,7 @@
 | supportsInstructionBreakpoints        |    🟩    |
 | supportsExceptionFilterOptions        |    🟩    |
 | supportsSingleThreadExecutionRequests |    🟥    |
-| supportsDataBreakpointBytes           |    🟨    |
+| supportsDataBreakpointBytes           |    🟩    |
 | breakpointModes                       |    🟨    |
 | supportsANSIStyling                   |    🟩    |
 
@@ -64,4 +64,4 @@
 
 `next`, `stepIn`, and `stepOut` treat `statement` and `line` as line steps. Use `instruction` to step through Lua bytecode.
 
-`disassemble`, `setInstructionBreakpoints`, and `stepInTargets` require Lua 5.3 or later.
+`disassemble`, `setInstructionBreakpoints`, `stepInTargets`, and data breakpoints require Lua 5.3 or later.

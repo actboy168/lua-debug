@@ -9,13 +9,13 @@ function event.initialized()
     }
 end
 
-function event.capabilities()
+function event.capabilities(capabilities)
     mgr.clientSend {
         type = 'event',
         seq = mgr.newSeq(),
         event = 'capabilities',
         body = {
-            capabilities = require 'common.capabilities'
+            capabilities = capabilities or require 'common.capabilities'
         }
     }
 end

@@ -123,6 +123,12 @@ end
 function CMD.initialized()
     initialized = true
     suspend = false
+    if not rdebug.dumpproto then
+        sendToMaster 'eventCapabilities' {
+            supportsDataBreakpoints = false,
+            supportsDataBreakpointBytes = false,
+        }
+    end
     sendToMaster 'eventThread' {
         reason = 'started',
     }
@@ -339,7 +345,7 @@ function CMD.scopes(pkg)
         command = pkg.command,
         seq = pkg.seq,
         body = {
-            scopes = variables.scopes(depth)
+            scopes = variables.scopes(depth, pkg.frameId)
         }
     }
 end
@@ -398,12 +404,42 @@ function CMD.readMemory(pkg)
         }
         return
     end
+    res.address = rdebug.dumpproto and pkg.address or tostring(pkg.offset)
     sendToMaster 'readMemory' {
         command = pkg.command,
         seq = pkg.seq,
         success = true,
         body = res
     }
+end
+
+function CMD.dataBreakpointInfo(pkg)
+    local path, frame = variables.dataTarget(pkg)
+    local frameId = frame and frame.id
+    local host = hookmgr.gethost()
+    local depth
+    if frameId then
+        local co = state == 'stopped' and findFrame((frameId >> 16) + 1)
+        if co then
+            hookmgr.sethost(co)
+            depth = frameId & 0xFFFF
+        else
+            path = nil
+        end
+    end
+    local id, description = watch.dataInfo(depth, path, frame and frame.scope, pkg.offset, pkg.bytes)
+    hookmgr.sethost(host)
+    sendToMaster 'dataBreakpointInfo' {
+        command = pkg.command, seq = pkg.seq,
+        body = { dataId = id, description = description, accessTypes = id and { 'write' }, canPersist = false },
+    }
+end
+
+function CMD.setDataBreakpoints(pkg)
+    local results = watch.setDataBreakpoints(pkg.breakpoints)
+    if #results > 0 then
+        sendToMaster 'setDataBreakpoints' { seq = pkg.seq, results = results }
+    end
 end
 
 function CMD.writeMemory(pkg)
@@ -437,6 +473,7 @@ function CMD.setExpression(pkg)
         }
         return
     end
+    variables.bindFrame(result, { id = pkg.frameId })
     sendToMaster 'setExpression' {
         command = pkg.command,
         seq = pkg.seq,
@@ -468,6 +505,7 @@ function CMD.evaluate(pkg)
         }
         return
     end
+    variables.bindFrame(result, { id = pkg.frameId })
     sendToMaster 'evaluate' {
         command = pkg.command,
         seq = pkg.seq,
@@ -613,6 +651,7 @@ end
 
 function CMD.restartFrame()
     stepTargets = nil
+    watch.resume()
     variables.clean()
     sendToMaster 'eventStop' {
         reason = 'restart',
@@ -770,7 +809,10 @@ function CMD.disassemble(pkg)
     }
 end
 
+local countStop
+
 local function runLoop(reason, level)
+    countStop = nil
     stepTargets = nil
     baseL = hookmgr.gethost()
     sendToMaster 'eventStop' (reason)
@@ -780,6 +822,7 @@ local function runLoop(reason, level)
     while state == 'stopped' do
         waitForCommand()
     end
+    watch.resume()
     -- References belong to this stop. Disconnect already cleans them on termination.
     if initialized then
         variables.clean()
@@ -841,6 +884,12 @@ end
 function event.step(line, proto)
     if not debuggeeReady() then return end
     rdebug.getinfo(0, line and "S" or "Sl", info)
+    -- A line hook can follow the count hook for the very same instruction.
+    if countStop then
+        local same = line == countStop.currentline and info.source == countStop.source
+        countStop = nil
+        if same then return end
+    end
     -- An instruction step also checks line breakpoints when entering a new line.
     if not line and (info.source ~= stepFrom.source or info.currentline ~= stepFrom.currentline) then
         line = info.currentline
@@ -888,8 +937,21 @@ function event.update()
     workerThreadUpdate()
 end
 
+local function resumeFromCount()
+    if state == 'stepping' then
+        countStop = rdebug.getinfo(0, "Sl", {})
+    end
+end
+
 function event.instbp(step, proto)
     if not debuggeeReady() then return end
+    countStop = nil
+    local ids = watch.hitData()
+    if ids then
+        state = 'stopped'
+        runLoop { reason = 'data breakpoint', hitBreakpointIds = ids }
+        return resumeFromCount()
+    end
     if proto and rdebug.currentpc then
         local curpc = rdebug.currentpc(0)
         if curpc >= 0 then
@@ -900,7 +962,7 @@ function event.instbp(step, proto)
                     reason = 'instruction breakpoint',
                     hitBreakpointIds = { bp.id }
                 }
-                return
+                return resumeFromCount()
             end
             if step and stepTargets and stepping.advance(stepTargets, proto, curpc) then
                 return
@@ -909,6 +971,7 @@ function event.instbp(step, proto)
     end
     if step then
         event.step(nil, proto)
+        if watch.dataActive() then resumeFromCount() end
     end
 end
 

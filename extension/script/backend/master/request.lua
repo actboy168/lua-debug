@@ -4,12 +4,16 @@ local event = require 'backend.master.event'
 local ev = require 'backend.event'
 local utility = require 'luadebug.utility'
 local resolve_config = require 'backend.master.resolve_config'
+local json = require 'common.json'
 
 local request = {}
 
 local firstWorker = true
 local closeProcess = false
 local pendingLocations = {}
+local pendingData = {}
+local stoppedThread
+local memoryBases, memoryRanges, nextRange = {}, {}, 0
 local state = 'none'
 local config = {
     initialize = {},
@@ -22,7 +26,13 @@ local config = {
 ev.on('close', function()
     state = "none"
     pendingLocations = {}
+    pendingData = {}
+    stoppedThread, memoryBases, memoryRanges = nil, {}, {}
     event.terminated()
+end)
+
+ev.on('stopped', function(w)
+    stoppedThread = w
 end)
 
 local function checkThreadId(req, threadId)
@@ -92,7 +102,6 @@ local function initializeWorkerBreakpoints(w, source, breakpoints, seq)
 end
 
 local function jsonvalue(v)
-    local json = require "common.json"
     if json.null == v then
         return
     end
@@ -156,6 +165,75 @@ local function genBreakpointID()
     return breakpointID
 end
 
+function request.dataBreakpointInfo(req)
+    local args = req.arguments
+    local w, variable, frame, memory, offset
+    local ref = args.variablesReference or args.frameId
+    if args.asAddress then
+        local address = type(args.name) == "string" and tonumber(args.name)
+        local range = math.type(address) == 'integer' and memoryRanges[address >> 32]
+        if range then
+            w, memory, offset = range.threadId, range.ref, address & 0xFFFFFFFF
+        end
+    elseif math.type(ref) == "integer" then
+        w = ref >> 24
+        if args.variablesReference then
+            variable = ref & 0xFFFFFF
+        else
+            frame = ref & 0xFFFFFF
+        end
+    elseif not ref then
+        w = stoppedThread or next(mgr.workers())
+    end
+    if not w or not mgr.hasThread(w) then
+        response.success(req, { dataId = json.null, description = "Unknown data location" })
+        return
+    end
+    mgr.workerSend(w, {
+        cmd = req.command, command = req.command, seq = req.seq,
+        name = args.name, valueId = variable, frameId = frame,
+        memory = memory, offset = offset, bytes = args.bytes,
+    })
+end
+
+local function finishData(query)
+    if next(query.waiting) then return end
+    pendingData[query.req.seq] = nil
+    response.success(query.req, { breakpoints = query.results })
+end
+
+ev.on('setDataBreakpoints', function(w, msg)
+    local query = pendingData[msg.seq]
+    if not query or not query.waiting[w] then return end
+    for _, bp in ipairs(msg.results) do
+        query.results[bp.index] = bp
+        bp.index = nil
+    end
+    query.waiting[w] = nil
+    finishData(query)
+end)
+
+function request.setDataBreakpoints(req)
+    local query = { req = req, waiting = {}, results = {} }
+    pendingData[req.seq] = query
+    for i, bp in ipairs(req.arguments.breakpoints) do
+        local w, key = tostring(bp.dataId):match("^data_(%d+)x(%d+)$")
+        w = tonumber(w)
+        query.results[i] = { verified = false, message = "Invalid data breakpoint" }
+        if w and mgr.hasThread(w) then
+            local list = query.waiting[w] or {}
+            query.waiting[w] = list
+            bp.id, bp.index, bp.key = genBreakpointID(), i, tonumber(key)
+            list[#list + 1] = bp
+        end
+    end
+    -- The request replaces the entire list, including workers with no new entries.
+    for w in pairs(mgr.workers()) do
+        mgr.workerSend(w, { cmd = req.command, seq = req.seq, breakpoints = query.waiting[w] or {} })
+    end
+    finishData(query)
+end
+
 local function isValidPath(path)
     local prefix = path:match "^(%a+):"
     return not (prefix and #prefix > 1)
@@ -187,6 +265,11 @@ ev.on('breakpointLocations', function(w, msg)
 end)
 
 ev.on('worker-exit', function(w)
+    if stoppedThread == w then stoppedThread = nil end
+    for _, query in pairs(pendingData) do
+        query.waiting[w] = nil
+        finishData(query)
+    end
     for _, query in pairs(pendingLocations) do
         query.waiting[w] = nil
         finishLocations(query)
@@ -546,6 +629,7 @@ function request.pause(req)
 end
 
 function request.continue(req)
+    memoryBases, memoryRanges = {}, {}
     mgr.workerBroadcast {
         cmd = 'run'
     }
@@ -555,6 +639,7 @@ function request.continue(req)
 end
 
 local function stepStarted(threadId, req)
+    memoryBases, memoryRanges = {}, {}
     mgr.workerBroadcastExclude(threadId, {
         cmd = 'run'
     })
@@ -667,6 +752,7 @@ function request.restartFrame(req)
     if not checkThreadId(req, threadId) then
         return
     end
+    memoryBases, memoryRanges = {}, {}
     response.success(req)
     mgr.workerSend(threadId, {
         cmd = 'restartFrame',
@@ -687,12 +773,27 @@ function request.readMemory(req)
     if not checkThreadId(req, threadId) then
         return
     end
+    local offset = args.offset or 0
+    if math.type(offset) ~= 'integer' or offset < 0 or offset > 0xFFFFFFFF then
+        response.error(req, "Invalid memory offset")
+        return
+    end
+    -- An address identifies a Lua memory reference plus a byte offset.
+    -- Never interpret client input as a pointer into the debuggee.
+    local base = memoryBases[memoryReference]
+    if not base then
+        nextRange = nextRange + 1
+        base = nextRange << 32
+        memoryBases[memoryReference] = base
+        memoryRanges[nextRange] = { threadId = threadId, ref = refId }
+    end
     mgr.workerSend(threadId, {
         cmd = 'readMemory',
+        address = tostring(base + offset),
         command = req.command,
         seq = req.seq,
         memoryReference = refId,
-        offset = args.offset,
+        offset = offset,
         count = args.count,
     })
 end

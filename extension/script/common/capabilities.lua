@@ -17,6 +17,8 @@ return {
     supportsTerminateThreadsRequest = true,
     supportsSetExpression = true,
     supportsTerminateRequest = true,
+    supportsDataBreakpoints = true,
+    supportsDataBreakpointBytes = true,
     supportsReadMemoryRequest = true,
     supportsWriteMemoryRequest = true,
     supportsDisassembleRequest = true,
