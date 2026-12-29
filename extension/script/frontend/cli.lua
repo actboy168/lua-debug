@@ -22,7 +22,10 @@ For a new script without -c or --keep, read commands from stdin. Results are JSO
 Commands: status, break [FILE:]N [if EXPR], logpoint [FILE:]N MESSAGE, clear [FILE:]N,
           breakpoints, locations FIRST [LAST], continue, next, step, out, stack [N],
           frame N (1-based), source [N], locals [--names | NAME ...], scopes,
-          variables REF [START COUNT], eval EXPR, exception, quit
+          variables REF [START COUNT], variables REF named START COUNT [TEXT],
+          eval EXPR, watch PATH, unwatch [PATH], exception, quit
+Variable pages use zero-based starts. TEXT matches part of a field name literally.
+Watch a variable or dotted field (e.g. player.hp) at Lua line boundaries.
 Kept sessions also support run, pause, wait.
 ]]
 
@@ -214,23 +217,43 @@ local function launch(s, opts)
 end
 
 local function expand(s, arg)
-    local id, first, count = arg:match("^(%d+)%s+(%d+)%s+(%d+)$")
+    local id, first, count, match = arg:match("^(%d+)%s+named%s+(%d+)%s+(%S+)%s*(.*)$")
+    local named = id ~= nil
+    if not named then
+        id, first, count = arg:match("^(%d+)%s+(%d+)%s+(%d+)$")
+    end
     local ref = positive(id or arg, "reference")
-    local size = s.references[ref]
-    if not size then
+    local sizes = s.references[ref]
+    if not sizes then
         error("Unknown variablesReference for this stop", 0)
     end
+    local size = sizes.indexed
     if first then
         count = positive(count, "count")
         first = math.tointeger(first)
-        if not first or first >= size or count > 1000 then
-            error("Invalid array range (maximum count is 1000)", 0)
+        if not first or count > 1000 or (named and not sizes.named)
+            or (not named and first >= size) or first > 0x7fffffff then
+            error("Invalid variable range (maximum count is 1000)", 0)
         end
+    end
+    if first and not named then
         return s:request("variables", {
             variablesReference = ref, filter = "indexed", start = first, count = math.min(count, size - first),
         })
     end
-    local result = s:request("variables", { variablesReference = ref })
+    if not sizes.named then
+        return s:request("variables", { variablesReference = ref })
+    end
+    first, count = first or 0, count or 100
+    if match == "" then match = nil end
+    local result = s:request("variables", {
+        variablesReference = ref, filter = "named", start = first, count = count + 1, nameFilter = match,
+    })
+    if #result.variables > count then
+        result.variables[count + 1] = nil
+        result.nextNamed = first + count
+    end
+    if named then return result end
     if size > 0 then
         local indexed = s:request("variables", {
             variablesReference = ref, filter = "indexed", start = 0, count = math.min(size, 101),
@@ -314,12 +337,12 @@ local function execute(s, name, arg)
         return { stackFrames = { table.unpack(frames, 1, math.min(count, #frames)) } }
     elseif name == "locals" then
         return locals(s, arg)
-    elseif name == "eval" then
-        if arg == "" then
+    elseif name == "eval" or name == "watch" or name == "unwatch" then
+        if name ~= "unwatch" and arg == "" then
             error("Expected an expression", 0)
         end
         return s:request("evaluate", {
-            expression = arg, frameId = s.frame.id, context = "watch",
+            expression = arg, frameId = s.frame.id, context = name == "eval" and "watch" or "lua-" .. name,
         })
     elseif name == "variables" then
         return expand(s, arg)
@@ -356,7 +379,7 @@ local function prepare(s, result)
     local function variable(var)
         local ref = var.variablesReference
         if ref and ref > 0 then
-            s.references[ref] = var.indexedVariables or 0
+            s.references[ref] = { indexed = var.indexedVariables or 0, named = var.namedVariables }
         end
         var.__vscodeVariableMenuContext = nil
         var.presentationHint = nil

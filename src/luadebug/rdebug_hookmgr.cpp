@@ -106,6 +106,7 @@ struct hookmgr {
     //
     bpmap break_proto;
     int break_mask = 0;
+    int watch_mask = 0;
 
     void break_add(lua_State* hL, Proto* p) {
         break_proto.set(p, bpmap::status::Break);
@@ -400,7 +401,7 @@ struct hookmgr {
                     step_level(hL, lua_stacklevel(hL));
                 }
             }
-            if (!((step_mask & LUA_MASKLINE) && (!stepL || stepL == hL)) && !(break_mask & LUA_MASKLINE))
+            if (!((step_mask & LUA_MASKLINE) && (!stepL || stepL == hL)) && !((break_mask | watch_mask) & LUA_MASKLINE))
                 return;
 #endif
             break;
@@ -433,6 +434,9 @@ struct hookmgr {
 #endif
             return;
         case LUA_HOOKRET:
+            if (watch_mask) {
+                notify(hL, "watch_return");
+            }
             if (update_mask) {
                 update_hook(hL);
             }
@@ -535,7 +539,7 @@ struct hookmgr {
     }
 
     void updatehookmask(lua_State* hL) {
-        int mask = break_mask | funcbp_mask | instbreak_mask;
+        int mask = break_mask | funcbp_mask | instbreak_mask | watch_mask;
         if (!stepL || stepL == hL) {
             mask |= step_mask;
             // A count hook runs before the line hook for the same instruction.
@@ -561,15 +565,16 @@ struct hookmgr {
         updatehookmask(hL);
     }
     void update_hook(lua_State* hL) {
-        if (!update_timer.update(200)) {
-            return;
+        if (update_timer.update(200)) {
+            notify(hL, "update");
         }
+    }
+    void notify(lua_State* hL, const char* name) {
         push_callback(L);
         luadebug::debughost::set(L, hL);
-        luadbg_pushstring(L, "update");
+        luadbg_pushstring(L, name);
         if (luadbg_pcall(L, 1, 0, 0) != LUADBG_OK) {
             luadbg_pop(L, 1);
-            return;
         }
     }
 
@@ -689,6 +694,14 @@ static int break_closeline(luadbg_State* L) {
     return 0;
 }
 
+static int watch_open(luadbg_State* L) {
+    // Keep line events inside callees even when stepping over or out.
+    auto* self       = hookmgr::get_self(L);
+    self->watch_mask = luadbg_toboolean(L, 1) ? LUA_MASKLINE | LUA_MASKRET : 0;
+    self->updatehookmask(luadebug::debughost::get(L));
+    return 0;
+}
+
 static int funcbp_open(luadbg_State* L) {
     hookmgr::get_self(L)->funcbp_open(luadebug::debughost::get(L), luadbg_toboolean(L, 1));
     return 0;
@@ -776,6 +789,7 @@ int luaopen_luadebug_hookmgr(luadbg_State* L) {
         { "break_del", break_del },
         { "break_open", break_open },
         { "break_closeline", break_closeline },
+        { "watch_open", watch_open },
         { "funcbp_open", funcbp_open },
         { "step_in", step_in },
         { "step_out", step_out },

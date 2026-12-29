@@ -5,6 +5,10 @@
 #include "compat/lua.h"
 #include "thunk/thunk.h"
 
+#if LUA_VERSION_NUM >= 505
+#    include <lstate.h>
+#endif
+
 namespace luadebug::eventfree {
     struct userdata {
         lua_Alloc l_allocf;
@@ -37,6 +41,25 @@ namespace luadebug::eventfree {
     }
     void destroy(lua_State* L, void* handle) {
         userdata* self = (userdata*)handle;
+#if LUA_VERSION_NUM >= 505
+        // Lua 5.5 buffers can outlive the debugger. External strings retain
+        // the allocator and user data that were active when they were built.
+#    if defined(LUADEBUG_DISABLE_THUNK)
+        const auto alloc = fake_allocf;
+        void* ud         = self;
+#    else
+        const auto alloc = (lua_Alloc)self->f->data;
+        void* ud         = self->l_ud;
+#    endif
+        for (GCObject* o = G(L)->allgc; o; o = o->next) {
+            if (o->tt != LUA_VLNGSTR) continue;
+            TString* s = gco2ts(o);
+            if (s->shrlen == LSTRMEM && s->falloc == alloc && s->ud == ud) {
+                s->falloc = self->l_allocf;
+                s->ud     = self->l_ud;
+            }
+        }
+#endif
         lua_setallocf(L, self->l_allocf, self->l_ud);
         delete self;
     }

@@ -9,8 +9,8 @@ function CMD.initWorker(WorkerIdent)
     mgr.initWorker(WorkerIdent)
 end
 
-function CMD.exitWorker(w)
-    mgr.exitWorker(w)
+function CMD.exitWorker(w, req)
+    mgr.exitWorker(w, req.flush)
     ev.emit('worker-exit', w)
 end
 

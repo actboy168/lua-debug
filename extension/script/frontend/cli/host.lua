@@ -70,14 +70,15 @@ local function serve(s, listener, run)
     -- Drain both pipes while 'run' is in progress even without a client.
     local pending, bytes, dropped = {}, 0, 0
     function s.emit(msg)
+        local size = #(msg.output or "") + #(msg.oldValue or "") + #(msg.newValue or "")
         if s.clientConnected then
             listener.sendmsg(msg)
         elseif msg.command then
             -- A disconnected client's reply does not belong to the next one.
             return
-        elseif #pending < 256 and bytes + #(msg.output or "") <= 65536 then
+        elseif #pending < 256 and bytes + size <= 65536 then
             pending[#pending + 1] = msg
-            bytes = bytes + #(msg.output or "")
+            bytes = bytes + size
         else
             dropped = dropped + 1
         end

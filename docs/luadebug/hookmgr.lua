@@ -77,6 +77,13 @@ end
 
 ---
 ---@param enable boolean
+---跟踪变量时，在单步跳过的函数内也触发行事件。
+---
+function hookmgr.watch_open(enable)
+end
+
+---
+---@param enable boolean
 ---启用`funcbp`事件。
 ---
 function hookmgr.funcbp_open(enable)

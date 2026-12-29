@@ -171,11 +171,12 @@ end
 
 ---
 ---@param t any
+---@param countKeys? boolean 为 true 时只统计有值的哈希槽位
 ---@return integer
 ---@return integer
 ---返回table数组部分和哈希部分的长度。
 ---
-function visitor.tablesize(t)
+function visitor.tablesize(t, countKeys)
 end
 
 ---

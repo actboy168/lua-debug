@@ -33,6 +33,12 @@ local function processMessage(self, msg)
     elseif msg.event == "stopped" then
         self.pendingStop = msg.body
     elseif msg.event == "output" then
+        local data = msg.body.data
+        if type(data) == "table" and data.event == "watch" then
+            data.source, data.line = msg.body.source, msg.body.line
+            self.emit(data)
+            return
+        end
         msg.body.event = "output"
         self.emit(msg.body)
     elseif msg.event == "breakpoint" then
@@ -61,8 +67,9 @@ function session:poll(timeout)
     local running = self.process:is_running()
     local stdout = readOutput(self, "stdout")
     local stderr = readOutput(self, "stderr")
-    -- Short scripts can exit before the master's terminated event is sent.
-    if not running and not stdout and not stderr then
+    -- A final event can span several socket reads after the process exits.
+    -- Launch failures before initialize have no connected socket to drain.
+    if not running and not stdout and not stderr and not self.connected then
         self.exitCode = assert(self.process:wait())
         error("Debuggee exited", 0)
     end
@@ -198,6 +205,8 @@ function session:launch(args)
         columnsStartAt1 = true,
         pathFormat = "path",
     })
+    self.connected = true
+    self.socket.event_close(function() self.connected = false end)
     self:request("launch", args)
     self:request("setExceptionBreakpoints", { filters = { "native", "panic" } })
 end

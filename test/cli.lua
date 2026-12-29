@@ -156,6 +156,52 @@ local function activeLines(version)
     end
 end
 
+local function inspect(version)
+    local file = "test/cli/inspect.lua"
+    local first = batch(0, "--lua", version, "--keep", "--idle-timeout", "15000",
+        "--break", "11", "-c", "locals scores", "-c", "watch player.hp", file)
+    local id = assert(first[1].sessionId)
+    local scores = first[2].variables[1]
+    assert(scores.namedVariables == 1253 and tonumber(first[3].result) == 100)
+    local vars = "variables " .. scores.variablesReference
+    local page = batch(0, "--session", id, "-c", vars, "-c", vars .. " named 0 5 x.y",
+        "-c", vars .. " named 1250 10", "-c", vars .. " 1 2")
+    assert(page[1].nextNamed == 100 and page[1].variables[1].name == "[metatable]")
+    assert(#page[2].variables == 1 and page[2].variables[1].name == "x.y")
+    assert(#page[3].variables == 3 and not page[3].nextNamed)
+    assert(#page[4].variables == 2 and tonumber(page[4].variables[2].value) == 9)
+    assert(not batch(1, "--session", id, "-c", "watch damage(player)")[1].success)
+    local r = batch(0, "--session", id, "-c", "clear 11", "-c", "watch player.missing",
+        "-c", "next", "-c", "unwatch player.hp", "-c", "continue")
+    assert(r[2].type == "nil")
+    for i, hp in ipairs { 100, 80 } do
+        local e = r[i + 2]
+        assert(e.event == "watch" and e.expression == "player.hp" and e.source.name == "inspect.lua")
+        assert(e.line == 6 + i and tonumber(e.oldValue) == hp and tonumber(e.newValue) == (i == 1 and 80 or 75))
+    end
+    assert(r[5].reason == "step" and r[5].frame.line == 12)
+    assert(r[6].command == "unwatch" and r[7].event == "exited")
+
+    local changes = batch(0, "--lua", version, "--break", "15", "-c", "watch player.hp",
+        "-c", "watch n", "-c", "watch flag", "-c", "continue", file)
+    local expected = { "nil", "40", "nil", "false" }
+    for i, value in ipairs(expected) do
+        local e = changes[i + 4]
+        assert(e.event == "watch" and e.line == i + 14)
+        assert(e.newValue == value or (i == 2 and tonumber(e.newValue) == 40))
+    end
+    -- The final assignment has no subsequent line event.
+    if version ~= "lua51" and version ~= "lua52" then
+        assert(changes[9].line == 20 and changes[9].newValue == "true")
+    end
+    assert(changes[#changes].event == "exited")
+
+    -- The last change spans several socket reads. It must arrive before exit.
+    local long = batch(0, "--lua", version, "--break", "15", "-c", "watch player.hp", "-c", "continue", file, "long")
+    assert(long[4].event == "watch" and long[4].newValue == '"' .. string.rep("x", 70000) .. '"')
+    assert(long[5].event == "exited" and long[5].exitCode == 0)
+end
+
 local function test(version)
     local r, output = batch(0, "--lua", version, "--break", "3 if x == 40",
         "-c", "eval x + y", "-c", "continue", target, "args", "-e", "two words", "")
@@ -176,6 +222,7 @@ local function test(version)
     interactive(version)
     kept(version)
     activeLines(version)
+    inspect(version)
     if version ~= "lua51" and version ~= "luajit" then
         local co = batch(0, "--lua", version, "--break", "23",
             "-c", "frame 3", "-c", "eval n", "-c", "frame 1", "-c", "eval n", "-c", "continue", target, "coroutine")

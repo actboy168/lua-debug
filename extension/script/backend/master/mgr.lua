@@ -17,6 +17,7 @@ local threadStatus = {}
 local threadName = {}
 local terminateDebuggeeCallback
 local quit = false
+local exitChannel
 
 mgr.keepSessionAlive = false
 
@@ -167,7 +168,8 @@ function mgr.setTerminateDebuggeeCallback(callback)
     callback()
 end
 
-function mgr.exitWorker(w)
+function mgr.exitWorker(w, flush)
+    local worker = threadChannel[w]
     threadChannel[w] = nil
     for WorkerIdent, threadId in pairs(threadCatalog) do
         if threadId == w then
@@ -178,6 +180,9 @@ function mgr.exitWorker(w)
     threadName[w] = nil
     if not mgr.keepSessionAlive and next(threadChannel) == nil then
         quit = true
+        exitChannel = flush and worker
+    elseif flush then
+        worker:push { cmd = 'flushed' }
     end
 end
 
@@ -257,6 +262,9 @@ function mgr.update()
     local event = require 'backend.master.event'
     event.terminated()
     socket.closeall()
+    if exitChannel then
+        exitChannel:push { cmd = 'flushed' }
+    end
     net.loop:stop()
     channel.destroy("DbgMaster")
 end

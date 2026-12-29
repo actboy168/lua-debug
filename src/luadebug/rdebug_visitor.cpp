@@ -424,6 +424,7 @@ namespace luadebug::visitor {
     }
 
     static int visitor_tablesize(luadbg_State* L, lua_State* hL, protected_area& area) {
+        const bool count_keys = luadbg_toboolean(L, 2);
         if (!copy_from_dbg(L, hL, area, 1, LUADBG_TTABLE)) {
             return 0;
         }
@@ -432,8 +433,20 @@ namespace luadebug::visitor {
             lua_pop(hL, 1);
             return 0;
         }
+        unsigned int size = table::hash_size(t);
+        if (count_keys) {
+            area.check_client_stack(1);
+            unsigned int used = 0;
+            for (unsigned int i = 0; i < size; ++i) {
+                if (table::get_hash_k(hL, t, i)) {
+                    lua_pop(hL, 1);
+                    ++used;
+                }
+            }
+            size = used;
+        }
         luadbg_pushinteger(L, table::array_size(t));
-        luadbg_pushinteger(L, table::hash_size(t));
+        luadbg_pushinteger(L, size);
         lua_pop(hL, 1);
         return 2;
     }

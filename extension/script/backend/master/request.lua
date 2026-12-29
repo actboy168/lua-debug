@@ -415,6 +415,9 @@ function request.variables(req)
         filter = args.filter,
         start = args.start,
         count = args.count,
+        nameFilter = args.nameFilter,
+        groupNamed = mgr.getClient().clientID == "vscode" and args.filter ~= "indexed"
+            and not args.start and not args.count,
     })
 end
 

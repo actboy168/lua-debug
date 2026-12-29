@@ -31,7 +31,14 @@ lua-debug cli --session ID -c "frame 1" -c next
 ```
 
 - Use `breakpoints` to compare `requestedLine` with the verified `line`. Check executable lines with `locations 1 20`. Clear a breakpoint by its requested line.
-- Expand a table with `variables REF` using a positive `variablesReference`. Get fresh references after switching frames or resuming. Repeated hits on the same line have distinct `stopId` values. Avoid `eval` calls that could change the state under investigation.
+- Expand a table with `variables REF` using a positive `variablesReference`. Use `variables REF named START COUNT` from `nextNamed` for fields and `variables REF START COUNT` from `nextIndex` for array elements. Starts are zero-based. To search field names for literal text, use `variables REF named 0 20 price` and keep the same text on later pages.
+- Get fresh references after switching frames or resuming. Repeated hits on the same line have distinct `stopId` values. Avoid `eval` calls that could change the state under investigation.
 - Use `continue` to wait for a stop or exit. For a long run, send `run` and query `lua-debug cli --session ID` later. After requesting `pause`, confirm the stop with `status` or `wait`. A command timeout closes the session.
+
+## Trace changes
+
+Pause while the variable is in scope, then run `lua-debug cli --session ID -c "watch player.hp" -c continue`. Read the `watch` events for `source`, `line`, `oldValue` and `newValue`. Tracing continues across stops until the selected frame exits or you run `unwatch player.hp` or `unwatch` (all).
+
+Watch accepts a name or dotted table fields. It reads raw values without calling metamethods. It samples at Lua line boundaries, so multiple writes on one line can coalesce. Lua 5.1 and 5.2 can miss a final local change when the frame returns. Enable tracing only around the relevant code because each line adds work.
 
 Close sessions you started with `lua-debug cli --session ID -c quit` when finished. Report the location and observed values that explain the failure. After a fix, repeat the same input in a fresh process and verify the expected result.

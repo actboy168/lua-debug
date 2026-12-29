@@ -36,22 +36,20 @@ local function hasActiveBreakpoint(bps, activeline)
     return false
 end
 
-local function bpKey(src)
-    if src.sourceReference then
-        return src.sourceReference
-    end
-    local path = fs.path_native(fs.path_normalize(src.path))
-    if src.startline then
-        return path..":"..src.startline
-    end
-    return path
-end
-
 local function bpClientKey(src)
     if src.sourceReference then
         return src.sourceReference
     end
     return fs.path_native(fs.path_normalize(src.path))
+end
+
+local function bpKey(src)
+    -- The line hook looks up the same source for every iteration of a loop.
+    if not src.bpKey then
+        local key = bpClientKey(src)
+        src.bpKey = src.startline and (key..":"..src.startline) or key
+    end
+    return src.bpKey
 end
 
 local function updateBreakpoint(src, breakpoints)
@@ -175,6 +173,7 @@ local function verifyBreakpointByLineInfo(src, breakpoints)
 end
 
 function m.find(src, currentline)
+    if not enable then return end
     local currentBP = currentactive[bpKey(src)]
     if not currentBP then
         hookmgr.break_closeline()
@@ -428,11 +427,7 @@ function m.hit_instbp(proto, pc)
 end
 
 function m.gate_instbreak(proto)
-    if next(instbreakpoints) == nil then
-        hookmgr.instbreak_open(false)
-        return
-    end
-    if not proto then
+    if not proto or next(instbreakpoints) == nil then
         return
     end
     hookmgr.instbreak_open(instbreakpoints[proto] ~= nil)

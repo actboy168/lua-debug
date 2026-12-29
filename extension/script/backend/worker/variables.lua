@@ -8,7 +8,7 @@ local eval = require 'backend.worker.eval'
 
 local SHORT_TABLE_ARRAY <const> = 15
 local SHORT_TABLE_HASH <const> = 100
-local MAX_TABLE_HASH <const> = 1000
+local HASH_BLOCK <const> = 512
 local TABLE_VALUE_MAXLEN <const> = 32
 local LUAVERSION = 54
 local isjit = false
@@ -159,23 +159,15 @@ function special_has.Global(frameId)
     if eval == "_G" and globalCache._G then
         local t = globalCache._G
         globalCache[frameId] = t
-        return #t.global > 0
+        return t.array > 0 or t.global > 0
     end
-    local t = { global = {}, standard = {}, eval = eval, value = value }
-    local asize = 0
-    local loct = rdebug.tablehash(value, 0, MAX_TABLE_HASH)
-    if loct then
-        asize = rdebug.tablesize(value)
-        for i = 1, #loct, 3 do
-            local key = loct[i]
-            if standard[key] then
-                t.standard[#t.standard+1] = loct[i]
-                t.standard[#t.standard+1] = loct[i+1]
-                t.standard[#t.standard+1] = loct[i+2]
-            else
-                t.global[#t.global+1] = loct[i]
-                t.global[#t.global+1] = loct[i+1]
-                t.global[#t.global+1] = loct[i+2]
+    local asize, used = rdebug.tablesize(value, true)
+    local t = { array = asize or 0, global = used or 0, standard = 0, eval = eval, value = value }
+    if used then
+        for key in pairs(standard) do
+            if rdebug.fieldv(value, key) ~= nil then
+                t.standard = t.standard + 1
+                t.global = t.global - 1
             end
         end
     end
@@ -183,12 +175,12 @@ function special_has.Global(frameId)
     if eval == "_G" then
         globalCache._G = t
     end
-    return asize ~= 0 or #t.global > 0
+    return t.array > 0 or t.global > 0
 end
 
 function special_has.Standard(frameId)
     local t = globalCache[frameId]
-    return #t.standard > 0
+    return t.standard > 0
 end
 
 local function floatNormalize(str)
@@ -616,9 +608,10 @@ local function varCreateReference(value, evaluateName, presentationHint, context
         }
         result.variablesReference = #varPool
         if type == "table" then
-            local asize, hsize = rdebug.tablesize(value)
-            result.indexedVariables = arrayBase + asize
-            result.namedVariables = hsize
+            local asize, used = rdebug.tablesize(value, true)
+            result.indexedVariables = asize == 0 and 0 or arrayBase + asize
+            result.namedVariables = used + (rdebug.getmetatablev(value) and 1 or 0)
+            varPool[#varPool].named = result.namedVariables
         end
     end
     return result
@@ -638,15 +631,19 @@ local function varCreateScopes(frameId, scopes, name, expensive)
         variablesReference = #varPool,
         expensive = expensive,
     }
-    if name == "Global" then
+    if name == "Global" or name == "Standard" then
         local cache = globalCache[frameId]
         local scope = scopes[#scopes]
-        local asize, hsize = rdebug.tablesize(cache.value)
-        scope.indexedVariables = asize == 0 and 0 or (arrayBase + asize)
-        scope.namedVariables = hsize
+        if name == "Global" then
+            scope.indexedVariables = cache.array == 0 and 0 or arrayBase + cache.array
+            scope.namedVariables = cache.global
+        else
+            scope.namedVariables = cache.standard
+        end
         local var = varPool[#varPool]
         var.v = cache.value
         var.eval = cache.eval
+        var.named = scope.namedVariables
     end
 end
 
@@ -777,56 +774,101 @@ local function extandTableIndexed(varRef, start, count)
     return vars
 end
 
-local function extandTableNamed(varRef)
+local function namedFields(entries, scope, match)
+    local fields = {}
+    for i = 1, #entries, 3 do
+        local key = entries[i]
+        if not scope or (standard[key] or false) == (scope == "Standard") then
+            local kind = rdebug.type(key)
+            local pair = varCanExtand(kind, key)
+            local name = pair and ("[%s]"):format(kind) or varGetName(key)
+            if not match or name:find(match, 1, true) then
+                fields[#fields + 1] = { name = name, index = i, pair = pair }
+            end
+        end
+    end
+    table.sort(fields, function(a, b)
+        if a.name == b.name then return a.index < b.index end
+        return a.name < b.name
+    end)
+    return fields
+end
+
+local function extandTable(varRef, filter, start, count, match)
+    start = start or 0
+    if filter == 'indexed' then
+        if varRef.special == "Standard" then
+            return {}
+        end
+        if not count or count == 0 then
+            count = arrayBase + rdebug.tablesize(varRef.v)
+        end
+        return extandTableIndexed(varRef, start, count)
+    end
     varRef.extand = varRef.extand or {}
     local t = varRef.v
     local evaluateName = varRef.eval
     local vars = {}
-    local loct = rdebug.tablehash(t, 0, MAX_TABLE_HASH)
-    for i = 1, #loct, 3 do
-        local key, value, valueref = loct[i], loct[i + 1], loct[i + 2]
-        local key_type = rdebug.type(key)
-        if varCanExtand(key_type, key) then
-            vars[#vars + 1] = varCreateTableKV(key, value, "variables")
-        else
+    local first, offset = 0, 0
+    local limit = count and count > 0 and count or math.huge
+    local meta = not varRef.special and rdebug.getmetatablev(t)
+    if meta and (not match or ("[metatable]"):find(match, 1, true)) then
+        offset = 1
+        if start == 0 then
             varCreate {
                 vars = vars,
                 varRef = varRef,
-                name = varGetName(key),
-                value = value,
-                evaluateName = evaluateTabelKey(evaluateName, key),
-                calcValue = function() return valueref end,
+                name = '[metatable]',
+                value = meta,
+                evaluateName = evaluateName and ('debug.getmetatable(%s)'):format(evaluateName),
+                calcValue = function() return rdebug.getmetatable(t) end,
+                presentationHint = { kind = "virtual" },
             }
         end
     end
-    table.sort(vars, function(a, b) return a.name < b.name end)
-    local meta = rdebug.getmetatablev(t)
-    if meta ~= nil then
-        varCreate {
-            vars = vars,
-            varRef = varRef,
-            name = '[metatable]',
-            value = meta,
-            evaluateName = evaluateName and ('debug.getmetatable(%s)'):format(evaluateName),
-            calcValue = function() return rdebug.getmetatable(t) end,
-            presentationHint = {
-                kind = "virtual"
-            }
-        }
-        table.insert(vars, 1, vars[#vars])
-        vars[#vars] = nil
+
+    -- Hash slots have holes. Sort within fixed blocks so that changing the
+    -- requested page size cannot reorder fields or skip a key.
+    local _, size = rdebug.tablesize(t)
+    local cursor = varRef.cursor
+    if cursor and cursor.match == match and cursor.size == size and start >= cursor.offset then
+        first, offset = cursor.first, cursor.offset
+    end
+    for slot = first, size - 1, HASH_BLOCK do
+        if #vars >= limit then break end
+        local entries = rdebug.tablehash(t, slot, slot + HASH_BLOCK - 1)
+        local skip = math.max(0, start - offset)
+        if not match and not varRef.special and skip >= #entries // 3 then
+            offset = offset + #entries // 3
+            goto continue
+        end
+        local fields = namedFields(entries, varRef.special, match)
+        for n = skip + 1, math.min(#fields, skip + limit - #vars) do
+            local field = fields[n]
+            local i = field.index
+            local key, value, valueref = entries[i], entries[i + 1], entries[i + 2]
+            if field.pair then
+                vars[#vars + 1] = varCreateTableKV(key, value, "variables")
+            else
+                varCreate {
+                    vars = vars,
+                    varRef = varRef,
+                    name = field.name,
+                    value = value,
+                    evaluateName = evaluateTabelKey(evaluateName, key),
+                    calcValue = function() return valueref end,
+                }
+            end
+        end
+        if #vars == limit then
+            -- Resume at this block, without retaining any keys or values.
+            varRef.cursor = { first = slot, offset = offset, match = match, size = size }
+            break
+        end
+        offset = offset + #fields
+        ::continue::
     end
     return vars
-end
-
-local function extandTable(varRef, filter, start, count)
-    if filter == 'indexed' then
-        return extandTableIndexed(varRef, start, count)
-    elseif filter == 'named' then
-        return extandTableNamed(varRef)
-    else
-        return extandTableNamed(varRef)
-    end
 end
 
 local function extandFunction(varRef)
@@ -1114,57 +1156,8 @@ function special_extand.Return(varRef)
     return vars
 end
 
-local function extandGlobalNamed(varRef)
-    varRef.extand = varRef.extand or {}
-    local frameId = varRef.frameId
-    local vars = {}
-    local cache = globalCache[frameId]
-    local loct = cache.global
-    for i = 1, #loct, 3 do
-        local key, value, valueref = loct[i], loct[i + 1], loct[i + 2]
-        varCreate {
-            vars = vars,
-            varRef = varRef,
-            name = varGetName(key),
-            value = value,
-            evaluateName = evaluateTabelKey(cache.eval, key),
-            calcValue = function() return valueref end,
-        }
-    end
-    table.sort(vars, function(a, b) return a.name < b.name end)
-    return vars
-end
-
-function special_extand.Global(varRef, filter, start, count)
-    if filter == 'indexed' then
-        return extandTableIndexed(varRef, start, count)
-    elseif filter == 'named' then
-        return extandGlobalNamed(varRef)
-    else
-        return extandGlobalNamed(varRef)
-    end
-end
-
-function special_extand.Standard(varRef)
-    varRef.extand = varRef.extand or {}
-    local frameId = varRef.frameId
-    local vars = {}
-    local cache = globalCache[frameId]
-    local loct = cache.standard
-    for i = 1, #loct, 3 do
-        local key, value, valueref = loct[i], loct[i + 1], loct[i + 2]
-        varCreate {
-            vars = vars,
-            varRef = varRef,
-            name = varGetName(key),
-            value = value,
-            evaluateName = evaluateTabelKey(cache.eval, key),
-            calcValue = function() return valueref end,
-        }
-    end
-    table.sort(vars, function(a, b) return a.name < b.name end)
-    return vars
-end
+special_extand.Global = extandTable
+special_extand.Standard = extandTable
 
 function special_extand.TableKV(varRef)
     varRef.extand = varRef.extand or {}
@@ -1291,17 +1284,17 @@ local function extandCData(varRef)
     return vars
 end
 
-local function extandValue(varRef, filter, start, count)
+local function extandValue(varRef, filter, start, count, match)
     if varRef.lazy then
         local var = varCreateReference(varRef.v, varRef.eval, {}, varRef.context, false)
         return { var }
     end
     if varRef.special then
-        return special_extand[varRef.special](varRef, filter, start, count)
+        return special_extand[varRef.special](varRef, filter, start, count, match)
     end
     local type = rdebug.type(varRef.v)
     if type == 'table' then
-        return extandTable(varRef, filter, start, count)
+        return extandTable(varRef, filter, start, count, match)
     elseif type == 'function' then
         return extandFunction(varRef)
     elseif type == 'c function' then
@@ -1340,6 +1333,7 @@ local function setValue(varRef, name, value)
     if not rdebug.assign(rvalue, newvalue) then
         return nil, 'Failed set variable'
     end
+    varRef.cursor = nil
     if extand.memoryReference then
         local memoryRef = memoryRefPool[extand.memoryReference]
         if memoryRef then
@@ -1368,15 +1362,30 @@ function m.scopes(frameId)
     return scopes
 end
 
-function m.extand(valueId, filter, start, count)
-    local varRef = varPool[valueId]
+function m.extand(request)
+    local varRef = varPool[request.valueId]
     if not varRef then
         return nil, 'Error variablesReference'
+    end
+    -- VS Code only chunks indexed children. Give large dictionaries their
+    -- own indexed container so mixed tables keep their normal array indices.
+    if request.groupNamed and varRef.named and varRef.named > 1000 then
+        varPool[#varPool + 1] = {
+            v = varRef.v, eval = varRef.eval, special = varRef.special, fieldsOnly = true,
+        }
+        return { {
+            name = "[fields]",
+            value = ("%d fields"):format(varRef.named),
+            presentationHint = { kind = "virtual" },
+            indexedVariables = varRef.named,
+            variablesReference = #varPool,
+        } }
     end
     -- Keep setters for previous pages, but only disambiguate duplicate names
     -- within the current variables response.
     varRef.generation = (varRef.generation or 0) + 1
-    return extandValue(varRef, filter, start, count)
+    local filter = varRef.fieldsOnly and "named" or request.filter
+    return extandValue(varRef, filter, request.start, request.count, request.nameFilter)
 end
 
 function m.set(valueId, name, value)

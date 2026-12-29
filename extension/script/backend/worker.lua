@@ -3,6 +3,7 @@ local variables = require 'backend.worker.variables'
 local source = require 'backend.worker.source'
 local breakpoint = require 'backend.worker.breakpoint'
 local evaluate = require 'backend.worker.evaluate'
+local watch = require 'backend.worker.watch'
 local traceback = require 'backend.worker.traceback'
 local stdout = require 'backend.worker.stdout'
 local luaver = require 'backend.worker.luaver'
@@ -352,7 +353,7 @@ function CMD.scopes(pkg)
 end
 
 function CMD.variables(pkg)
-    local vars, err = variables.extand(pkg.valueId, pkg.filter, pkg.start, pkg.count)
+    local vars, err = variables.extand(pkg)
     if not vars then
         sendToMaster 'variables' {
             command = pkg.command,
@@ -454,7 +455,14 @@ end
 
 function CMD.evaluate(pkg)
     local depth = selectFrame(pkg.frameId)
-    local ok, result = evaluate.run(depth, pkg.expression, pkg.context)
+    local ok, result
+    if pkg.context == "lua-watch" then
+        ok, result = watch.add(depth, pkg.expression)
+    elseif pkg.context == "lua-unwatch" then
+        ok, result = watch.remove(pkg.expression)
+    else
+        ok, result = evaluate.run(depth, pkg.expression, pkg.context)
+    end
     if not ok then
         sendToMaster 'evaluate' {
             command = pkg.command,
@@ -727,6 +735,7 @@ end
 local function runLoop(reason, level)
     baseL = hookmgr.gethost()
     sendToMaster 'eventStop' (reason)
+    watch.pending = false
     skipFrame = level or 0
     workerThreadUpdate()
     while state == 'stopped' do
@@ -736,7 +745,12 @@ end
 
 local event = {}
 
+event.watch_return = watch.sample
+
 local function event_breakpoint(src, line)
+    if watch.active() then
+        watch.sample(src, line)
+    end
     if not source.valid(src) then
         hookmgr.break_closeline()
         return
@@ -1004,7 +1018,20 @@ function event.setThreadName(name)
 end
 
 function event.exit()
-    sendToMaster 'exitWorker' {}
+    sendToMaster 'exitWorker' { flush = watch.pending }
+    -- The process can exit while the master is still encoding the last changes.
+    if watch.pending then
+        local time = require 'bee.time'
+        local deadline = time.monotonic() + 500
+        wait = wait or require("common.net").watch(workerThread)
+        while true do
+            local ok, msg = workerThread:pop()
+            if ok and msg.cmd == 'flushed' then break end
+            local remaining = deadline - time.monotonic()
+            if remaining <= 0 then break end
+            if not ok then wait(remaining) end
+        end
+    end
     if wait then
         require("common.net").loop:stop()
     end

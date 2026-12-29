@@ -40,16 +40,18 @@ local function checkMemory(s, enabled)
     end
 end
 
-local function test(s, version, output, start)
-    local cwd = fs.current_path():string()
-    local program = cwd .. "/test/cli/lines.lua"
+local cwd = fs.current_path():string()
+
+local function launch(s, version, file, start, memoryEvents)
+    local program = cwd .. "/test/cli/" .. file
     s.deadline = time.monotonic() + 10000
-    local memoryEvents = start == 21
     local request = s.request
     function s:request(command, args)
         if command ~= "initialize" then
             return request(self, command, args)
         end
+        args.clientID = "vscode"
+        args.supportsVariablePaging = true
         args.supportsMemoryReferences = true
         args.supportsMemoryEvent = memoryEvents
         local caps = request(self, command, args)
@@ -69,6 +71,47 @@ local function test(s, version, output, start)
     s:request("configurationDone", {})
     assert(s:waitForStop().frame.line == start)
     s:request("setBreakpoints", { source = { path = program }, breakpoints = {} })
+end
+
+local function checkFields(s, version)
+    launch(s, version, "inspect.lua", 11)
+    local function evaluate(expr)
+        return s:request("evaluate", { frameId = s.frame.id, context = "watch", expression = expr })
+    end
+    local t = evaluate("scores")
+    local ref = t.variablesReference
+    local function page(start, count)
+        return s:request("variables", {
+            variablesReference = ref, filter = "named", start = start, count = count,
+        }).variables
+    end
+    local group = page()[1]
+    assert(group.name == "[fields]" and group.indexedVariables == t.namedVariables)
+    local last = s:request("variables", {
+        variablesReference = group.variablesReference, filter = "indexed", start = 1250, count = 100,
+    }).variables
+    assert(#last == 3 and last[1].name == page(1250, 1)[1].name)
+    local seen, key = {}, nil
+    for start = 0, t.namedVariables - 1, 173 do
+        local vars = page(start, 173)
+        assert(#vars == math.min(173, t.namedVariables - start))
+        for _, v in ipairs(vars) do
+            assert(not seen[v.name])
+            seen[v.name] = true
+            if not key and v.name:match("^role_") then key = v.name end
+        end
+    end
+    assert(seen["[metatable]"] and seen["x.y"] and seen.xay)
+    for i = 2, 2500, 2 do assert(seen["role_" .. i]) end
+    assert(#page(t.namedVariables, 10) == 0)
+    -- A setter from the first page must still refer to the same table slot.
+    s:request("setVariable", { variablesReference = ref, name = key, value = "9000" })
+    assert(tonumber(evaluate("scores." .. key).result) == 9000)
+end
+
+local function test(s, version, output, start)
+    local memoryEvents = start == 21
+    launch(s, version, "lines.lua", start, memoryEvents)
     -- With the setup breakpoint cleared before dofile, only stepping can
     -- discover the module. In both cases the target stops before increment.
     while s.frame.line ~= 21 do
@@ -134,6 +177,10 @@ local function test(s, version, output, start)
 end
 
 for _, version in ipairs { ... } do
+    local fields = newSession(function() end)
+    local ok, err = xpcall(checkFields, debug.traceback, fields, version)
+    fields:close()
+    assert(ok, err)
     for _, start in ipairs { 21, 18 } do
         local output = {}
         local s = newSession(function(msg)

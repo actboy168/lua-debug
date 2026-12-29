@@ -25,3 +25,8 @@ elseif arg[1] == "coroutine" then
     local ok, value = coroutine.resume(co)
     assert(ok and value == 9)
 end
+if jit and jit.os == "Windows" then
+    local ffi = require "ffi"
+    ffi.cdef "void * __stdcall GetConsoleWindow(void);"
+    assert(ffi.C.GetConsoleWindow() == nil, "CLI target acquired a console")
+end

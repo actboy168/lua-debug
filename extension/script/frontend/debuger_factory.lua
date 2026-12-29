@@ -187,7 +187,7 @@ local function create_luaexe_in_console(args, dbg, address, stdio)
         return nil, err
     end
     local option = {
-        console = 'hide',
+        console = 'disable',
         searchPath = true,
         stdin = stdio and stdio.stdin,
         stdout = stdio and stdio.stdout,
