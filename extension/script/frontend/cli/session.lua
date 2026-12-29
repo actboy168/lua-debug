@@ -9,12 +9,7 @@ local session = {}
 session.__index = session
 
 local function readOutput(self, category)
-    local pipe = self.process[category]
-    local n = sp.peek(pipe)
-    if not n or n == 0 then
-        return false
-    end
-    local data = pipe:read(math.min(n, 8192))
+    local data = sp.read(self.process[category], 8192)
     if not data then
         return false
     end
@@ -235,8 +230,6 @@ local function launch(self, args)
     end
     self.process = process
     self.socketPath = fs.temp_directory_path() / name
-    process.stdout:setvbuf "no"
-    process.stderr:setvbuf "no"
 end
 
 function session:start(args)

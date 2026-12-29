@@ -24,6 +24,10 @@ elseif arg[1] == "coroutine" then
     end)
     local ok, value = coroutine.resume(co)
     assert(ok and value == 9)
+elseif arg[1] == "output" then
+    local size = tonumber(arg[2])
+    io.write(("o"):rep(size))
+    io.stderr:write(("e"):rep(size))
 end
 if jit and jit.os == "Windows" then
     local ffi = require "ffi"

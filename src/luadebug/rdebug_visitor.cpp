@@ -12,35 +12,11 @@
 #include "rdebug_debughost.h"
 #include "rdebug_lua.h"
 #include "symbolize/symbolize.h"
+#include "util/host_call.h"
 #include "util/protected_area.h"
 #include "util/refvalue.h"
 
-#ifdef LUAJIT_VERSION
-#    include <lj_cdata.h>
-#    include <lj_debug.h>
-#else
-#    include <lstate.h>
-#endif
-
 namespace luadebug::visitor {
-    static int debug_pcall(lua_State* hL, int nargs, int nresults, int errfunc) {
-#ifdef LUAJIT_VERSION
-        global_State* g = G(hL);
-        bool needClean  = !hook_active(g);
-        hook_enter(g);
-        int ok = lua_pcall(hL, nargs, nresults, errfunc);
-        if (needClean)
-            hook_leave(g);
-#else
-        lu_byte oldah = hL->allowhook;
-        hL->allowhook = 0;
-        int ok        = lua_pcall(hL, nargs, nresults, errfunc);
-        hL->allowhook = oldah;
-#endif
-
-        return ok;
-    }
-
     static int copy_to_dbg(lua_State* hL, luadbg_State* L, int idx = -1) {
         int t = lua_type(hL, idx);
         switch (t) {
@@ -269,67 +245,52 @@ namespace luadebug::visitor {
         return 0;
     }
 
+    // With getref, each value is followed by its reference.
+    template <typename T, bool getref = false>
+    static void append_value(luadbg_State* L, lua_State* hL, luadbg_Integer& n, unsigned int index, int slot = -1) {
+        if constexpr (getref) {
+            refvalue::create(L, 1, T { index });
+            if (copy_to_dbg(hL, L, slot) == LUA_TNONE) {
+                luadbg_pushvalue(L, -1);
+            }
+            luadbg_rawseti(L, -3, ++n);
+        } else if (copy_to_dbg(hL, L, slot) == LUA_TNONE) {
+            refvalue::create(L, 1, T { index });
+        }
+        luadbg_rawseti(L, -2, ++n);
+    }
+
     template <bool getref = true>
     static int visitor_userdata_pairs(luadbg_State* L, lua_State* hL, protected_area& area) {
-        area.check_client_stack(4);
-        if (!copy_from_dbg(L, hL, area, 1, LUADBG_TUSERDATA)) {
-            return 0;
-        }
-        if (!lua_getmetatable(hL, -1)) {
-            lua_pop(hL, 1);
-            return 0;
-        }
-        lua_getfield(hL, -1, "__pairs");
-        if (LUA_TFUNCTION != lua_type(hL, -1)) {
-            lua_pop(hL, 3);
-            return 0;
-        }
-        lua_remove(hL, -2);
-        lua_insert(hL, -2);
-        if (debug_pcall(hL, 1, 3, 0)) {
-            lua_pop(hL, 1);
+        area.check_client_stack(6);
+        if (!copy_from_dbg(L, hL, area, 1, LUADBG_TUSERDATA) || !begin_pairs(hL)) {
             return 0;
         }
         luadbg_newtable(L);
-        luadbg_Integer n   = 0;
-        unsigned int index = 0;
-        for (;;) {
-            // next, t, k
-            lua_pushvalue(hL, -3);
-            lua_pushvalue(hL, -3);
-            lua_pushvalue(hL, -3);
-            lua_remove(hL, -4);
-            // next, t, next, t, k
-            if (debug_pcall(hL, 2, 2, 0)) {
-                lua_pop(hL, 3);
+        luadbg_Integer n = 0;
+        for (unsigned int i = 0;; ++i) {
+            int type = next_pair(hL);
+            if (type == LUA_TNONE) {
                 return 0;
             }
-            // next, t, k, v
-            if (lua_isnoneornil(hL, -2)) {
-                lua_pop(hL, 4);
+            if (type == LUA_TNIL) {
                 return 1;
             }
-            if (copy_to_dbg(hL, L, -2) == LUA_TNONE) {
-                refvalue::create(L, 1, refvalue::USERDATA_KEY { index });
-            }
-            luadbg_rawseti(L, -2, ++n);
-
-            if (getref) {
-                refvalue::create(L, 1, refvalue::USERDATA_VAL { index });
-                if (copy_to_dbg(hL, L, -1) == LUA_TNONE) {
-                    luadbg_pushvalue(L, -1);
-                }
-                luadbg_rawseti(L, -3, ++n);
-            } else {
-                if (copy_to_dbg(hL, L, -1) == LUA_TNONE) {
-                    refvalue::create(L, 1, refvalue::USERDATA_VAL { index });
-                }
-            }
-            luadbg_rawseti(L, -2, ++n);
+            append_value<refvalue::USERDATA_KEY>(L, hL, n, i, -2);
+            append_value<refvalue::USERDATA_VAL, getref>(L, hL, n, i);
             lua_pop(hL, 1);
-
-            ++index;
         }
+    }
+
+    static const void* push_table(luadbg_State* L, lua_State* hL, protected_area& area) {
+        if (!copy_from_dbg(L, hL, area, 1, LUADBG_TTABLE)) {
+            return nullptr;
+        }
+        const void* t = lua_topointer(hL, -1);
+        if (!t) {
+            lua_pop(hL, 1);
+        }
+        return t;
     }
 
     template <bool getref = true>
@@ -337,38 +298,18 @@ namespace luadebug::visitor {
         unsigned int i = area.optinteger<unsigned int>(L, 2, 0);
         unsigned int j = area.optinteger<unsigned int>(L, 3, (std::numeric_limits<unsigned int>::max)());
         area.check_client_stack(4);
-        if (!copy_from_dbg(L, hL, area, 1, LUADBG_TTABLE)) {
-            return 0;
-        }
-        const void* tv = lua_topointer(hL, -1);
+        const void* tv = push_table(L, hL, area);
         if (!tv) {
-            lua_pop(hL, 1);
             return 0;
         }
         luadbg_newtable(L);
-        luadbg_Integer n  = 0;
-        unsigned int maxn = table::array_size(tv);
-        if (maxn == 0) {
-            lua_pop(hL, 1);
-            return 1;
-        }
-        j = (std::min)(j, maxn - 1);
-        for (; i <= j; ++i) {
+        luadbg_Integer n        = 0;
+        const unsigned int size = table::array_size(tv);
+        for (; i < size && i <= j; ++i) {
             bool ok = table::get_array(hL, tv, i);
             (void)ok;
             assert(ok);
-            if (getref) {
-                refvalue::create(L, 1, refvalue::TABLE_ARRAY { i });
-                if (copy_to_dbg(hL, L) == LUA_TNONE) {
-                    luadbg_pushvalue(L, -1);
-                }
-                luadbg_rawseti(L, -3, ++n);
-            } else {
-                if (copy_to_dbg(hL, L) == LUA_TNONE) {
-                    refvalue::create(L, 1, refvalue::TABLE_ARRAY { i });
-                }
-            }
-            luadbg_rawseti(L, -2, ++n);
+            append_value<refvalue::TABLE_ARRAY, getref>(L, hL, n, i);
             lua_pop(hL, 1);
         }
         lua_pop(hL, 1);
@@ -380,42 +321,18 @@ namespace luadebug::visitor {
         unsigned int i = area.optinteger<unsigned int>(L, 2, 0);
         unsigned int j = area.optinteger<unsigned int>(L, 3, (std::numeric_limits<unsigned int>::max)());
         area.check_client_stack(4);
-        if (!copy_from_dbg(L, hL, area, 1, LUADBG_TTABLE)) {
-            return 0;
-        }
-        const void* tv = lua_topointer(hL, -1);
+        const void* tv = push_table(L, hL, area);
         if (!tv) {
-            lua_pop(hL, 1);
             return 0;
         }
         luadbg_newtable(L);
-        luadbg_Integer n  = 0;
-        unsigned int maxn = table::hash_size(tv);
-        if (maxn == 0) {
-            lua_pop(hL, 1);
-            return 1;
-        }
-        j = (std::min)(j, maxn - 1);
-        for (; i <= j; ++i) {
+        luadbg_Integer n        = 0;
+        const unsigned int size = table::hash_size(tv);
+        for (; i < size && i <= j; ++i) {
             if (table::get_hash_kv(hL, tv, i)) {
-                if (copy_to_dbg(hL, L) == LUA_TNONE) {
-                    refvalue::create(L, 1, refvalue::TABLE_HASH_KEY { i });
-                }
-                luadbg_rawseti(L, -2, ++n);
+                append_value<refvalue::TABLE_HASH_KEY>(L, hL, n, i);
                 lua_pop(hL, 1);
-
-                if (getref) {
-                    refvalue::create(L, 1, refvalue::TABLE_HASH_VAL { i });
-                    if (copy_to_dbg(hL, L) == LUA_TNONE) {
-                        luadbg_pushvalue(L, -1);
-                    }
-                    luadbg_rawseti(L, -3, ++n);
-                } else {
-                    if (copy_to_dbg(hL, L) == LUA_TNONE) {
-                        refvalue::create(L, 1, refvalue::TABLE_HASH_VAL { i });
-                    }
-                }
-                luadbg_rawseti(L, -2, ++n);
+                append_value<refvalue::TABLE_HASH_VAL, getref>(L, hL, n, i);
                 lua_pop(hL, 1);
             }
         }
@@ -425,12 +342,8 @@ namespace luadebug::visitor {
 
     static int visitor_tablesize(luadbg_State* L, lua_State* hL, protected_area& area) {
         const bool count_keys = luadbg_toboolean(L, 2);
-        if (!copy_from_dbg(L, hL, area, 1, LUADBG_TTABLE)) {
-            return 0;
-        }
-        const void* t = lua_topointer(hL, -1);
+        const void* t         = push_table(L, hL, area);
         if (!t) {
-            lua_pop(hL, 1);
             return 0;
         }
         unsigned int size = table::hash_size(t);
@@ -503,155 +416,78 @@ namespace luadebug::visitor {
         }
     }
 
-    static int visitor_type(luadbg_State* L, lua_State* hL, protected_area& area) {
-        switch (luadbg_type(L, 1)) {
-        case LUADBG_TNIL:
-            luadbg_pushstring(L, "nil");
-            return 1;
-        case LUADBG_TBOOLEAN:
-            luadbg_pushstring(L, "boolean");
-            return 1;
-        case LUADBG_TSTRING:
-            luadbg_pushstring(L, "string");
-            return 1;
-        case LUADBG_TLIGHTUSERDATA:
-            luadbg_pushstring(L, "lightuserdata");
-            return 1;
-        case LUADBG_TNUMBER:
-#if LUA_VERSION_NUM >= 503 || defined(LUAJIT_VERSION)
-            if (luadbg_isinteger(L, 1)) {
-                luadbg_pushstring(L, "integer");
-            } else {
-                luadbg_pushstring(L, "float");
-            }
-#else
-            luadbg_pushstring(L, "float");
-#endif
-            return 1;
-        case LUADBG_TUSERDATA:
-            break;
-        default:
-            luadbg_pushstring(L, "unexpected");
-            return 1;
-        }
-        area.check_client_stack(3);
-        refvalue::value* v = (refvalue::value*)luadbg_touserdata(L, 1);
-        int t              = refvalue::eval(v, hL);
-        switch (t) {
-        case LUA_TNONE:
-            luadbg_pushstring(L, "unknown");
-            return 1;
+    static const char* target_type(lua_State* hL, int type) {
+        switch (type) {
         case LUA_TFUNCTION:
-            if (lua_iscfunction(hL, -1)) {
-                luadbg_pushstring(L, "c function");
-            } else {
-                luadbg_pushstring(L, "function");
-            }
-            break;
+            return lua_iscfunction(hL, -1) ? "c function" : "function";
         case LUA_TNUMBER:
 #if LUA_VERSION_NUM >= 503 || defined(LUAJIT_VERSION)
-            if (lua_isinteger(hL, -1)) {
-                luadbg_pushstring(L, "integer");
-            } else {
-                luadbg_pushstring(L, "float");
-            }
+            return lua_isinteger(hL, -1) ? "integer" : "float";
 #else
-            luadbg_pushstring(L, "float");
+            return "float";
 #endif
-            break;
         case LUA_TLIGHTUSERDATA:
-            luadbg_pushstring(L, "lightuserdata");
-            break;
+            return "lightuserdata";
 #ifdef LUAJIT_VERSION
         case LUA_TCDATA:
-            luadbg_pushstring(L, lua_cdatatype(hL, -1));
-            break;
+            return lua_cdatatype(hL, -1);
 #endif
         default:
-            luadbg_pushstring(L, lua_typename(hL, t));
-            break;
+            return lua_typename(hL, type);
         }
-        lua_pop(hL, 1);
-        return 1;
     }
 
+    template <bool with_value>
     static int visitor_value(luadbg_State* L, lua_State* hL, protected_area& area) {
-        switch (luadbg_type(L, 1)) {
+        constexpr int results = with_value ? 2 : 1;
+        int type              = luadbg_type(L, 1);
+        switch (type) {
         case LUADBG_TNIL:
-            luadbg_pushstring(L, "nil");
-            luadbg_pushvalue(L, 1);
-            return 2;
         case LUADBG_TBOOLEAN:
-            luadbg_pushstring(L, "boolean");
-            luadbg_pushvalue(L, 1);
-            return 2;
         case LUADBG_TSTRING:
-            luadbg_pushstring(L, "string");
-            luadbg_pushvalue(L, 1);
-            return 2;
+            luadbg_pushstring(L, luadbg_typename(L, type));
+            break;
         case LUADBG_TLIGHTUSERDATA:
             luadbg_pushstring(L, "lightuserdata");
-            luadbg_pushvalue(L, 1);
-            return 2;
+            break;
         case LUADBG_TNUMBER:
 #if LUA_VERSION_NUM >= 503 || defined(LUAJIT_VERSION)
-            if (luadbg_isinteger(L, 1)) {
-                luadbg_pushstring(L, "integer");
-                luadbg_pushvalue(L, 1);
-                return 2;
-            }
-#endif
+            luadbg_pushstring(L, luadbg_isinteger(L, 1) ? "integer" : "float");
+#else
             luadbg_pushstring(L, "float");
-            luadbg_pushvalue(L, 1);
-            return 2;
-        case LUADBG_TUSERDATA:
+#endif
             break;
+        case LUADBG_TUSERDATA: {
+            area.check_client_stack(3);
+            auto* ref = static_cast<refvalue::value*>(luadbg_touserdata(L, 1));
+            int t     = refvalue::eval(ref, hL);
+            if (t == LUA_TNONE) {
+                luadbg_pushstring(L, "unknown");
+                if constexpr (with_value) {
+                    luadbg_pushnil(L);
+                }
+                return results;
+            }
+            luadbg_pushstring(L, target_type(hL, t));
+            if constexpr (with_value) {
+                if (copy_to_dbg(hL, L) == LUA_TNONE) {
+                    luadbg_pushfstring(L, "%p", lua_topointer(hL, -1));
+                }
+            }
+            lua_pop(hL, 1);
+            return results;
+        }
         default:
             luadbg_pushstring(L, "unexpected");
-            luadbg_pushnil(L);
-            return 2;
-        }
-        area.check_client_stack(3);
-        refvalue::value* v = (refvalue::value*)luadbg_touserdata(L, 1);
-        int t              = refvalue::eval(v, hL);
-        switch (t) {
-        case LUA_TNONE:
-            luadbg_pushstring(L, "unknown");
-            luadbg_pushnil(L);
-            return 2;
-        case LUA_TFUNCTION:
-            if (lua_iscfunction(hL, -1)) {
-                luadbg_pushstring(L, "c function");
-            } else {
-                luadbg_pushstring(L, "function");
+            if constexpr (with_value) {
+                luadbg_pushnil(L);
             }
-            break;
-        case LUA_TNUMBER:
-#if LUA_VERSION_NUM >= 503 || defined(LUAJIT_VERSION)
-            if (lua_isinteger(hL, -1)) {
-                luadbg_pushstring(L, "integer");
-                break;
-            }
-#endif
-            luadbg_pushstring(L, "float");
-            break;
-        case LUA_TLIGHTUSERDATA:
-            luadbg_pushstring(L, "lightuserdata");
-            break;
-#ifdef LUAJIT_VERSION
-        case LUA_TCDATA:
-            luadbg_pushstring(L, lua_cdatatype(hL, -1));
-            break;
-#endif
-        default:
-            luadbg_pushstring(L, lua_typename(hL, t));
-            break;
+            return results;
         }
-        if (copy_to_dbg(hL, L) == LUA_TNONE) {
-            luadbg_pushfstring(L, "%p", lua_topointer(hL, -1));
+        if constexpr (with_value) {
+            luadbg_pushvalue(L, 1);
         }
-        lua_pop(hL, 1);
-        return 2;
+        return results;
     }
 
     static int visitor_equal(luadbg_State* L, lua_State* hL, protected_area& area) {
@@ -680,72 +516,6 @@ namespace luadebug::visitor {
         }
         luadbg_pushboolean(L, lua_rawequal(hL, -1, -2));
         lua_pop(hL, 2);
-        return 1;
-    }
-
-    static int visitor_tostring(luadbg_State* L, lua_State* hL, protected_area& area) {
-        switch (luadbg_type(L, 1)) {
-        case LUADBG_TNIL:
-            luadbg_pushstring(L, "nil");
-            return 1;
-        case LUADBG_TBOOLEAN:
-            luadbg_pushstring(L, luadbg_toboolean(L, 1) ? "true" : "false");
-            return 1;
-        case LUADBG_TNUMBER:
-            if (luadbg_isinteger(L, 1)) {
-                luadbg_pushfstring(L, "%d", luadbg_tointeger(L, 1));
-                return 1;
-            }
-            luadbg_pushfstring(L, "%f", luadbg_tonumber(L, 1));
-            return 1;
-        case LUADBG_TSTRING:
-            luadbg_settop(L, 1);
-            return 1;
-        case LUADBG_TLIGHTUSERDATA:
-            luadbg_pushfstring(L, "lightuserdata: %p", luadbg_topointer(L, 1));
-            return 1;
-        default:
-            luadbg_pushnil(L);
-            return 1;
-        case LUADBG_TUSERDATA:
-            break;
-        }
-        area.check_client_stack(3);
-        refvalue::value* v = (refvalue::value*)luadbg_touserdata(L, 1);
-        if (refvalue::eval(v, hL) == LUA_TNONE) {
-            luadbg_pushstring(L, "nil");
-            return 1;
-        }
-        switch (lua_type(hL, -1)) {
-        case LUADBG_TNIL:
-            luadbg_pushstring(L, "nil");
-            break;
-        case LUADBG_TBOOLEAN:
-            luadbg_pushstring(L, lua_toboolean(hL, -1) ? "true" : "false");
-            break;
-        case LUADBG_TNUMBER:
-#if LUA_VERSION_NUM >= 503 || defined(LUAJIT_VERSION)
-            if (lua_isinteger(hL, -1)) {
-                luadbg_pushfstring(L, "%d", lua_tointeger(hL, -1));
-                break;
-            }
-#endif
-            luadbg_pushfstring(L, "%f", lua_tonumber(hL, -1));
-            break;
-        case LUADBG_TSTRING: {
-            size_t sz;
-            const char* str = lua_tolstring(hL, -1, &sz);
-            luadbg_pushlstring(L, str, sz);
-            break;
-        }
-        case LUADBG_TLIGHTUSERDATA:
-            luadbg_pushfstring(L, "lightuserdata: %p", lua_topointer(hL, -1));
-            break;
-        default:
-            luadbg_pushfstring(L, "%s: %p", lua_typename(hL, lua_type(hL, -1)), lua_topointer(hL, -1));
-            break;
-        }
-        lua_pop(hL, 1);
         return 1;
     }
 
@@ -1102,7 +872,9 @@ namespace luadebug::visitor {
         return 1;
     }
 
+    template <bool watch>
     static int visitor_eval(luadbg_State* L, lua_State* hL, protected_area& area) {
+        int top   = lua_gettop(hL);
         int nargs = luadbg_gettop(L);
         area.check_client_stack(nargs);
         if (!copy_from_dbg(L, hL, area, 1, LUADBG_TFUNCTION)) {
@@ -1111,47 +883,31 @@ namespace luadebug::visitor {
         for (int i = 2; i <= nargs; ++i) {
             copy_from_dbg_clonetable(L, hL, area, i);
         }
-        if (debug_pcall(hL, nargs - 1, 1, 0)) {
+        if (debug_pcall(hL, nargs - 1, watch ? LUA_MULTRET : 1) != LUA_OK) {
             luadbg_pushboolean(L, 0);
             luadbg_pushstring(L, lua_tostring(hL, -1));
             lua_pop(hL, 1);
             return 2;
         }
         luadbg_pushboolean(L, 1);
-        if (copy_to_dbg(hL, L) == LUA_TNONE) {
-            luadbg_pushfstring(L, "%s: %p", lua_typename(hL, lua_type(hL, -1)), lua_topointer(hL, -1));
-        }
-        lua_pop(hL, 1);
-        return 2;
-    }
-
-    static int visitor_watch(luadbg_State* L, lua_State* hL, protected_area& area) {
-        int n     = lua_gettop(hL);
-        int nargs = luadbg_gettop(L);
-        area.check_client_stack(nargs);
-        if (!copy_from_dbg(L, hL, area, 1, LUADBG_TFUNCTION)) {
-            return 0;
-        }
-        for (int i = 2; i <= nargs; ++i) {
-            copy_from_dbg_clonetable(L, hL, area, i);
-        }
-        if (debug_pcall(hL, nargs - 1, LUA_MULTRET, 0)) {
-            luadbg_pushboolean(L, 0);
-            luadbg_pushstring(L, lua_tostring(hL, -1));
+        if constexpr (watch) {
+            area.check_client_stack(3);
+            int rets = lua_gettop(hL) - top;
+            area.check_host_stack(rets);
+            registry_table(hL, refvalue::REGISTRY_TYPE::DEBUG_WATCH);
+            for (int i = 0; i < rets; ++i) {
+                lua_pushvalue(hL, i - rets - 1);
+                registry_ref(L, hL, refvalue::REGISTRY_TYPE::DEBUG_WATCH);
+            }
+            lua_settop(hL, top);
+            return 1 + rets;
+        } else {
+            if (copy_to_dbg(hL, L) == LUA_TNONE) {
+                luadbg_pushfstring(L, "%s: %p", lua_typename(hL, lua_type(hL, -1)), lua_topointer(hL, -1));
+            }
             lua_pop(hL, 1);
             return 2;
         }
-        area.check_client_stack(3);
-        luadbg_pushboolean(L, 1);
-        int rets = lua_gettop(hL) - n;
-        area.check_host_stack(rets);
-        registry_table(hL, refvalue::REGISTRY_TYPE::DEBUG_WATCH);
-        for (int i = 0; i < rets; ++i) {
-            lua_pushvalue(hL, i - rets - 1);
-            registry_ref(L, hL, refvalue::REGISTRY_TYPE::DEBUG_WATCH);
-        }
-        lua_settop(hL, n);
-        return 1 + rets;
     }
 
     static int visitor_cleanwatch(luadbg_State* L, lua_State* hL, protected_area& area) {
@@ -1372,17 +1128,16 @@ namespace luadebug::visitor {
             { "tablesize", protected_call<visitor_tablesize> },
             { "udread", protected_call<visitor_udread> },
             { "udwrite", protected_call<visitor_udwrite> },
-            { "type", protected_call<visitor_type> },
-            { "value", protected_call<visitor_value> },
+            { "type", protected_call<visitor_value<false>> },
+            { "value", protected_call<visitor_value<true>> },
             { "equal", protected_call<visitor_equal> },
-            { "tostring", protected_call<visitor_tostring> },
             { "assign", protected_call<visitor_assign> },
             { "assign_field", protected_call<visitor_assign_field> },
             { "getinfo", protected_call<visitor_getinfo> },
             { "lineinfo", protected_call<visitor_lineinfo> },
             { "load", protected_call<visitor_load> },
-            { "eval", protected_call<visitor_eval> },
-            { "watch", protected_call<visitor_watch> },
+            { "eval", protected_call<visitor_eval<false>> },
+            { "watch", protected_call<visitor_eval<true>> },
             { "cleanwatch", protected_call<visitor_cleanwatch> },
             { "costatus", protected_call<visitor_costatus> },
             { "gccount", protected_call<visitor_gccount> },

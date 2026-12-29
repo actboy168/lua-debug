@@ -338,12 +338,33 @@ local function varGetName(v)
     return ("%s: %s"):format(type, value)
 end
 
+-- Read the value without invoking the target's __tostring.
+local function rawToString(v)
+    if type(v) ~= "userdata" then
+        return tostring(v)
+    end
+    local kind, value = rdebug.value(v)
+    if kind == "lightuserdata" then
+        return ("lightuserdata: %p"):format(value)
+    end
+    if kind == "string" or type(value) ~= "string" then
+        return tostring(value)
+    end
+    -- Non-copyable values are returned as address strings.
+    if kind == "c function" then
+        kind = "function"
+    elseif kind == "ctype" then
+        kind = "cdata"
+    end
+    return kind .. ": " .. value
+end
+
 local function varGetShortUserdata(value)
     local meta = rdebug.getmetatablev(value)
     if meta ~= nil then
         local name = rdebug.fieldv(meta, '__name')
         if name ~= nil then
-            return rdebug.tostring(name)
+            return rawToString(name)
         end
     end
     return 'userdata'
@@ -507,7 +528,7 @@ local function varGetUserdata(value, allow_lazy)
         end
         local name = rdebug.fieldv(meta, '__name')
         if name ~= nil then
-            return rdebug.tostring(name), "userdata"
+            return rawToString(name), "userdata"
         end
     end
     return 'userdata', "userdata"
@@ -1413,7 +1434,7 @@ function m.readMemory(memoryReference, offset, count)
     end
     offset = offset or 0
     if memoryRef.type == "string" then
-        local str = rdebug.tostring(memoryRef.value)
+        local str = rawToString(memoryRef.value)
         local slice = str:sub(offset + 1, offset + count)
         if not slice then
             return {
@@ -1508,7 +1529,7 @@ function m.tostring(v)
     if meta ~= nil then
         local name = rdebug.fieldv(meta, '__name')
         if name ~= nil then
-            type = rdebug.tostring(name)
+            type = rawToString(name)
         end
     end
     return ("%s: %s"):format(type, value)

@@ -134,7 +134,7 @@ local function findfirstlua(message)
 end
 
 local function replacewhere(flags, error)
-    local errormessage = rdebug.tostring(error)
+    local errormessage = tostring(error)
     if flags[1] == "syntax" then
         return findfirstlua(errormessage)
     end

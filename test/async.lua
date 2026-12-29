@@ -25,35 +25,18 @@ end
 
 local function stdioPackets()
     local sp = require 'bee.subprocess'
+    local stdio = require 'frontend.stdio'
     local first = protocol.send({ seq = 101 }, {})
     local second = protocol.send({ seq = 102 }, {})
-    assert(#first % 2 == 1 and #second % 2 == 1)
-    -- Simulate the second packet arriving between peek and the first read.
-    local script = ([[
-        local sp = require 'bee.subprocess'
-        local peek = sp.peek
-        local first = true
-        sp.peek = function(file)
-            if first then
-                first = false
-                return %d
-            end
-            return peek(file)
-        end
-        local stdio = require 'frontend.stdio'
-        assert(stdio.recvmsg().seq == 101)
-        assert(stdio.recvmsg().seq == 102)
-        os.exit(0, true)
-    ]]):format(#first)
-    local child <close> = assert(sp.spawn {
-        require("bee.sys").exe_path(), "-e", script,
-        stdin = true, stderr = true, hideWindow = true,
-    })
-    assert(require("bee.windows").filemode(child.stdin, "b"))
-    child.stdin:write(first .. second)
-    child.stdin:close()
-    local errors = child.stderr:read("a")
-    assert(child:wait() == 0, errors)
+    -- The last byte of the first packet arrives together with the second.
+    local chunks = { first:sub(1, -2), false, first:sub(-1) .. second, false }
+    local read = sp.read
+    sp.read = function() return table.remove(chunks, 1) end
+    assert(not stdio.recvmsg())
+    assert(not stdio.recvmsg())
+    assert(stdio.recvmsg().seq == 101)
+    assert(stdio.recvmsg().seq == 102)
+    sp.read = read
 end
 
 local function address(protocol, host)
@@ -79,19 +62,11 @@ local function dap(port)
             reply = await(client.recvmsg)
             client.closeall()
         else
-            if require("bee.platform").os == "windows" then
-                local windows = require 'bee.windows'
-                assert(windows.filemode(child.stdin, "b"))
-                assert(windows.filemode(child.stdout, "b"))
-            end
             child.stdin:write(protocol.send(request, {}))
             child.stdin:flush()
-            -- Keep unread bytes visible to sp.peek across partial reads.
-            child.stdout:setvbuf "no"
             local state = {}
             reply = await(function()
-                local n = sp.peek(child.stdout)
-                if n and n > 0 then return protocol.recv(child.stdout:read(n), state) end
+                return protocol.recv(sp.read(child.stdout), state)
             end)
         end
         assert(reply.success and reply.command == "initialize" and reply.request_seq == 1)
@@ -254,9 +229,7 @@ for i = 1, 3 do
     assert(ok and value == -i)
     assert(not inbox:pop())
 end
-if require("bee.platform").os == "windows" then
-    stdioPackets()
-end
+stdioPackets()
 dap()
 dap(address("tcp", "127.0.0.1"):match(":(%d+)$"))
 unix()

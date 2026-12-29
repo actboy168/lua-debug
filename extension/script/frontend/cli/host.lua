@@ -34,7 +34,7 @@ function host.client(opts, emit)
     if not opts.keep and not fs.is_directory(dir) then error("Session not found: " .. id, 0) end
     local process <close> = opts.keep and start(id)
     local client = socket("connect:@" .. (dir / "socket"):string())
-    local closed = false
+    local ready, closed = false, false
     client.event_close(function() closed = true end)
     -- A queued client can be cancelled before the host accepts it. Send
     -- commands only after the host is ready for this particular connection.
@@ -44,6 +44,8 @@ function host.client(opts, emit)
         local msg = client.recvmsg()
         if msg then
             if msg.ready then
+                -- The socket can still hold output after the host exits.
+                ready = true
                 client.sendmsg(opts)
             elseif msg.done then
                 client.closeall()
@@ -52,7 +54,7 @@ function host.client(opts, emit)
                 emit(msg)
             end
             deadline = time.monotonic() + opts.timeout + 2000
-        elseif closed or time.monotonic() >= deadline or (process and not process:is_running()) then
+        elseif closed or time.monotonic() >= deadline or (not ready and process and not process:is_running()) then
             break
         else
             client.update(100)

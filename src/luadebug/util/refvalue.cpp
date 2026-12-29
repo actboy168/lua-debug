@@ -7,59 +7,23 @@
 
 #include "compat/table.h"
 #include "rdebug_lua.h"
-
-#ifdef LUAJIT_VERSION
-#    include <lj_cdata.h>
-#    include <lj_debug.h>
-#else
-#    include <lstate.h>
-#endif
+#include "util/host_call.h"
 
 namespace luadebug::refvalue {
-    static int debug_pcall(lua_State* hL, int nargs, int nresults, int errfunc) {
-#ifdef LUAJIT_VERSION
-        global_State* g = G(hL);
-        bool needClean  = !hook_active(g);
-        hook_enter(g);
-        int ok = lua_pcall(hL, nargs, nresults, errfunc);
-        if (needClean)
-            hook_leave(g);
-#else
-        lu_byte oldah = hL->allowhook;
-        hL->allowhook = 0;
-        int ok        = lua_pcall(hL, nargs, nresults, errfunc);
-        hL->allowhook = oldah;
-#endif
-        return ok;
-    }
-
-    template <typename T>
-    int eval(T&, lua_State*, value*);
-
-    template <>
-    int eval<FRAME_LOCAL>(FRAME_LOCAL& v, lua_State* hL, value*) {
+    static int eval(FRAME_LOCAL v, lua_State* hL, value*) {
         lua_Debug ar;
-        if (lua_getstack(hL, v.frame, &ar) == 0)
+        if (!lua_getstack(hL, v.frame, &ar) || !lua_getlocal(hL, &ar, v.n)) {
             return LUA_TNONE;
-        const char* name = lua_getlocal(hL, &ar, v.n);
-        if (name) {
-            return lua_type(hL, -1);
         }
-        return LUA_TNONE;
+        return lua_type(hL, -1);
     }
 
-    template <>
-    int eval<FRAME_FUNC>(FRAME_FUNC& v, lua_State* hL, value*) {
+    static int eval(FRAME_FUNC v, lua_State* hL, value*) {
         lua_Debug ar;
-        if (lua_getstack(hL, v.frame, &ar) == 0)
-            return LUA_TNONE;
-        if (lua_getinfo(hL, "f", &ar) == 0)
-            return LUA_TNONE;
-        return LUA_TFUNCTION;
+        return lua_getstack(hL, v.frame, &ar) && lua_getinfo(hL, "f", &ar) ? LUA_TFUNCTION : LUA_TNONE;
     }
 
-    template <>
-    int eval<GLOBAL>(GLOBAL& v, lua_State* hL, value*) {
+    static int eval(GLOBAL, lua_State* hL, value*) {
 #if LUA_VERSION_NUM == 501
         lua_pushvalue(hL, LUA_GLOBALSINDEX);
         return LUA_TTABLE;
@@ -68,8 +32,7 @@ namespace luadebug::refvalue {
 #endif
     }
 
-    template <>
-    int eval<REGISTRY>(REGISTRY& v, lua_State* hL, value*) {
+    static int eval(REGISTRY v, lua_State* hL, value*) {
         switch (v.type) {
         case REGISTRY_TYPE::REGISTRY:
             lua_pushvalue(hL, LUA_REGISTRYINDEX);
@@ -83,33 +46,41 @@ namespace luadebug::refvalue {
         }
     }
 
-    template <>
-    int eval<STACK>(STACK& v, lua_State* hL, value*) {
+    static int eval(STACK v, lua_State* hL, value*) {
         lua_pushvalue(hL, v.index);
         return lua_type(hL, -1);
     }
 
-    template <>
-    int eval<UPVALUE>(UPVALUE& v, lua_State* hL, value* parent) {
-        int t = eval(parent, hL);
-        if (t == LUA_TNONE)
-            return LUA_TNONE;
-        if (t != LUA_TFUNCTION) {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
+    // A failed lookup must leave the target stack unchanged.
+    static bool push_parent(lua_State* hL, value* parent, int expected) {
+        int type = eval(parent, hL);
+        if (type == expected) {
+            return true;
         }
-        if (lua_getupvalue(hL, -1, v.n)) {
-            lua_replace(hL, -2);
-            return lua_type(hL, -1);
-        } else {
+        if (type != LUA_TNONE) {
             lua_pop(hL, 1);
-            return LUA_TNONE;
         }
+        return false;
     }
 
-    template <>
-    int eval<METATABLE>(METATABLE& v, lua_State* hL, value* parent) {
-        switch (v.type) {
+    static int replace_parent(lua_State* hL, bool found) {
+        if (!found) {
+            lua_pop(hL, 1);
+            return LUA_TNONE;
+        }
+        lua_replace(hL, -2);
+        return lua_type(hL, -1);
+    }
+
+    static int eval(UPVALUE v, lua_State* hL, value* parent) {
+        if (!push_parent(hL, parent, LUA_TFUNCTION)) {
+            return LUA_TNONE;
+        }
+        return replace_parent(hL, lua_getupvalue(hL, -1, v.n) != nullptr);
+    }
+
+    static bool push_metatable_target(lua_State* hL, value* parent, int type) {
+        switch (type) {
         case LUA_TNIL:
             lua_pushnil(hL);
             break;
@@ -123,153 +94,75 @@ namespace luadebug::refvalue {
             lua_pushstring(hL, "");
             break;
         case LUA_TLIGHTUSERDATA:
-            lua_pushlightuserdata(hL, NULL);
+            lua_pushlightuserdata(hL, nullptr);
             break;
         case LUA_TTABLE:
         case LUA_TUSERDATA: {
             int t = eval(parent, hL);
-            if (t == LUA_TNONE)
-                return LUA_TNONE;
-            if (t != LUA_TTABLE && t != LUA_TUSERDATA) {
-                lua_pop(hL, 1);
-                return LUA_TNONE;
+            if (t == LUA_TTABLE || t == LUA_TUSERDATA) {
+                return true;
             }
-            break;
+            if (t != LUA_TNONE) {
+                lua_pop(hL, 1);
+            }
+            return false;
         }
         default:
-            return LUA_TNONE;
+            return false;
         }
-        if (lua_getmetatable(hL, -1)) {
-            lua_replace(hL, -2);
-            return lua_type(hL, -1);
-        } else {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
-        }
+        return true;
     }
 
-    template <>
-    int eval<USERVALUE>(USERVALUE& v, lua_State* hL, value* parent) {
-        int t = eval(parent, hL);
-        if (t == LUA_TNONE)
-            return LUA_TNONE;
-        if (t != LUA_TUSERDATA) {
-            lua_pop(hL, 1);
+    static int eval(METATABLE v, lua_State* hL, value* parent) {
+        if (!push_metatable_target(hL, parent, v.type)) {
             return LUA_TNONE;
         }
-        t = lua_getiuservalue(hL, -1, v.n);
+        return replace_parent(hL, lua_getmetatable(hL, -1));
+    }
+
+    static int eval(USERVALUE v, lua_State* hL, value* parent) {
+        if (!push_parent(hL, parent, LUA_TUSERDATA)) {
+            return LUA_TNONE;
+        }
+        int t = lua_getiuservalue(hL, -1, v.n);
         lua_replace(hL, -2);
         return t;
     }
 
-    template <>
-    int eval<TABLE_ARRAY>(TABLE_ARRAY& v, lua_State* hL, value* parent) {
-        int t = eval(parent, hL);
-        if (t == LUA_TNONE)
-            return LUA_TNONE;
-        if (t != LUA_TTABLE) {
-            lua_pop(hL, 1);
+    using table_access = bool (*)(lua_State*, const void*, unsigned int);
+
+    static int eval_table(lua_State* hL, value* parent, unsigned int index, table_access get) {
+        if (!push_parent(hL, parent, LUA_TTABLE)) {
             return LUA_TNONE;
         }
-        const void* tv = lua_topointer(hL, -1);
-        if (!tv) {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
-        }
-        if (!luadebug::table::get_array(hL, tv, v.index)) {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
-        }
-        lua_replace(hL, -2);
-        return lua_type(hL, -1);
+        const void* t = lua_topointer(hL, -1);
+        return replace_parent(hL, t && get(hL, t, index));
     }
 
-    template <>
-    int eval<TABLE_HASH_KEY>(TABLE_HASH_KEY& v, lua_State* hL, value* parent) {
-        int t = eval(parent, hL);
-        if (t == LUA_TNONE)
-            return LUA_TNONE;
-        if (t != LUA_TTABLE) {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
-        }
-        const void* tv = lua_topointer(hL, -1);
-        if (!tv) {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
-        }
-        if (!luadebug::table::get_hash_k(hL, tv, v.index)) {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
-        }
-        lua_replace(hL, -2);
-        return lua_type(hL, -1);
+    static int eval(TABLE_ARRAY v, lua_State* hL, value* parent) {
+        return eval_table(hL, parent, v.index, table::get_array);
     }
 
-    template <>
-    int eval<TABLE_HASH_VAL>(TABLE_HASH_VAL& v, lua_State* hL, value* parent) {
-        int t = eval(parent, hL);
-        if (t == LUA_TNONE)
-            return LUA_TNONE;
-        if (t != LUA_TTABLE) {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
-        }
-        const void* tv = lua_topointer(hL, -1);
-        if (!tv) {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
-        }
-        if (!luadebug::table::get_hash_v(hL, tv, v.index)) {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
-        }
-        lua_replace(hL, -2);
-        return lua_type(hL, -1);
+    static int eval(TABLE_HASH_KEY v, lua_State* hL, value* parent) {
+        return eval_table(hL, parent, v.index, table::get_hash_k);
     }
 
-    template <>
-    int eval<USERDATA_KEY>(USERDATA_KEY& v, lua_State* hL, value* parent) {
-        int t = eval(parent, hL);
-        if (t == LUA_TNONE)
-            return LUA_TNONE;
-        if (t != LUA_TUSERDATA) {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
-        }
-        if (!lua_getmetatable(hL, -1)) {
-            lua_pop(hL, 1);
+    static int eval(TABLE_HASH_VAL v, lua_State* hL, value* parent) {
+        return eval_table(hL, parent, v.index, table::get_hash_v);
+    }
+
+    static int eval_userdata(lua_State* hL, value* parent, unsigned int index, bool key) {
+        if (!push_parent(hL, parent, LUA_TUSERDATA) || !begin_pairs(hL)) {
             return LUA_TNONE;
         }
-        lua_getfield(hL, -1, "__pairs");
-        if (LUA_TFUNCTION != lua_type(hL, -1)) {
-            lua_pop(hL, 3);
-            return LUA_TNONE;
-        }
-        lua_remove(hL, -2);
-        lua_insert(hL, -2);
-        if (debug_pcall(hL, 1, 3, 0)) {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
-        }
-        for (auto i = 0;; ++i) {
-            // next, t, k
-            lua_pushvalue(hL, -3);
-            lua_pushvalue(hL, -3);
-            lua_pushvalue(hL, -3);
-            lua_remove(hL, -4);
-            // next, t, next, t, k
-            if (debug_pcall(hL, 2, 2, 0)) {
-                lua_pop(hL, 3);
+        for (unsigned int i = 0;; ++i) {
+            int type = next_pair(hL);
+            if (type == LUA_TNONE || type == LUA_TNIL) {
                 return LUA_TNONE;
             }
-            // next, t, k, v
-            if (lua_isnoneornil(hL, -2)) {
-                lua_pop(hL, 4);
-                return LUA_TNONE;
-            }
-            if (i == v.index) {
-                lua_pop(hL, 1);
+            if (i == index) {
+                // Keep just the requested key or value.
+                lua_remove(hL, key ? -1 : -2);
                 lua_remove(hL, -2);
                 lua_remove(hL, -2);
                 return lua_type(hL, -1);
@@ -278,73 +171,23 @@ namespace luadebug::refvalue {
         }
     }
 
-    template <>
-    int eval<USERDATA_VAL>(USERDATA_VAL& v, lua_State* hL, value* parent) {
-        int t = eval(parent, hL);
-        if (t == LUA_TNONE)
-            return LUA_TNONE;
-        if (t != LUA_TUSERDATA) {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
-        }
-        if (!lua_getmetatable(hL, -1)) {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
-        }
-        lua_getfield(hL, -1, "__pairs");
-        if (LUA_TFUNCTION != lua_type(hL, -1)) {
-            lua_pop(hL, 3);
-            return LUA_TNONE;
-        }
-        lua_remove(hL, -2);
-        lua_insert(hL, -2);
-        if (debug_pcall(hL, 1, 3, 0)) {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
-        }
-        for (auto i = 0;; ++i) {
-            // next, t, k
-            lua_pushvalue(hL, -3);
-            lua_pushvalue(hL, -3);
-            lua_pushvalue(hL, -3);
-            lua_remove(hL, -4);
-            // next, t, next, t, k
-            if (debug_pcall(hL, 2, 2, 0)) {
-                lua_pop(hL, 3);
-                return LUA_TNONE;
-            }
-            // next, t, k, v
-            if (lua_isnoneornil(hL, -2)) {
-                lua_pop(hL, 4);
-                return LUA_TNONE;
-            }
-            if (i == v.index) {
-                lua_remove(hL, -2);
-                lua_remove(hL, -2);
-                lua_remove(hL, -2);
-                return lua_type(hL, -1);
-            }
-            lua_pop(hL, 1);
-        }
+    static int eval(USERDATA_KEY v, lua_State* hL, value* parent) {
+        return eval_userdata(hL, parent, v.index, true);
     }
 
-    template <>
-    int eval<FENV>(FENV& v, lua_State* hL, value* parent) {
-        int t = eval(parent, hL);
-        if (t == LUA_TNONE)
-            return LUA_TNONE;
-        if (t != LUA_TFUNCTION) {
-            lua_pop(hL, 1);
-            return LUA_TNONE;
-        }
+    static int eval(USERDATA_VAL v, lua_State* hL, value* parent) {
+        return eval_userdata(hL, parent, v.index, false);
+    }
+
+    static int eval(FENV, lua_State* hL, value* parent) {
 #if LUA_VERSION_NUM == 501
-        lua_getfenv(hL, -1);
-        lua_replace(hL, -2);
-        return lua_type(hL, -1);
-#else
-        lua_pop(hL, 1);
-        return LUA_TNONE;
+        if (push_parent(hL, parent, LUA_TFUNCTION)) {
+            lua_getfenv(hL, -1);
+            lua_replace(hL, -2);
+            return lua_type(hL, -1);
+        }
 #endif
+        return LUA_TNONE;
     }
 
     int eval(value* v, lua_State* hL) {
@@ -352,61 +195,30 @@ namespace luadebug::refvalue {
     }
 
     template <typename T>
-    bool assign(T&, lua_State*, value*) {
+    static bool assign(T, lua_State*, value*) {
         return false;
     }
 
-    template <>
-    bool assign<FRAME_LOCAL>(FRAME_LOCAL& v, lua_State* hL, value*) {
+    static bool assign(FRAME_LOCAL v, lua_State* hL, value*) {
         lua_Debug ar;
         if (lua_getstack(hL, v.frame, &ar) == 0) {
             return false;
         }
-        if (lua_setlocal(hL, &ar, v.n) != NULL) {
-            return true;
-        }
-        return false;
+        return lua_setlocal(hL, &ar, v.n) != nullptr;
     }
 
-    template <>
-    bool assign<UPVALUE>(UPVALUE& v, lua_State* hL, value* parent) {
-        int t = eval(parent, hL);
-        if (t != LUA_TFUNCTION)
+    static bool assign(UPVALUE v, lua_State* hL, value* parent) {
+        if (!push_parent(hL, parent, LUA_TFUNCTION)) {
             return false;
+        }
         lua_insert(hL, -2);
-        return lua_setupvalue(hL, -2, v.n) != NULL;
+        return lua_setupvalue(hL, -2, v.n) != nullptr;
     }
 
-    template <>
-    bool assign<METATABLE>(METATABLE& v, lua_State* hL, value* parent) {
-        switch (v.type) {
-        case LUA_TNIL:
-            lua_pushnil(hL);
-            break;
-        case LUA_TBOOLEAN:
-            lua_pushboolean(hL, 0);
-            break;
-        case LUA_TNUMBER:
-            lua_pushinteger(hL, 0);
-            break;
-        case LUA_TSTRING:
-            lua_pushstring(hL, "");
-            break;
-        case LUA_TLIGHTUSERDATA:
-            lua_pushlightuserdata(hL, NULL);
-            break;
-        case LUA_TTABLE:
-        case LUA_TUSERDATA: {
-            int t = eval(parent, hL);
-            if (t != LUA_TTABLE && t != LUA_TUSERDATA) {
-                return false;
-            }
-            break;
-        }
-        default:
+    static bool assign(METATABLE v, lua_State* hL, value* parent) {
+        if (!push_metatable_target(hL, parent, v.type)) {
             return false;
         }
-
         lua_insert(hL, -2);
         int metattype = lua_type(hL, -1);
         if (metattype != LUA_TNIL && metattype != LUA_TTABLE) {
@@ -416,40 +228,30 @@ namespace luadebug::refvalue {
         return true;
     }
 
-    template <>
-    bool assign<USERVALUE>(USERVALUE& v, lua_State* hL, value* parent) {
-        int t = eval(parent, hL);
-        if (t != LUA_TUSERDATA)
+    static bool assign(USERVALUE v, lua_State* hL, value* parent) {
+        if (!push_parent(hL, parent, LUA_TUSERDATA)) {
             return false;
+        }
         lua_insert(hL, -2);
         lua_setiuservalue(hL, -2, v.n);
         return true;
     }
 
-    template <>
-    bool assign<TABLE_ARRAY>(TABLE_ARRAY& v, lua_State* hL, value* parent) {
-        int t = eval(parent, hL);
-        if (t != LUA_TTABLE)
+    static bool assign_table(lua_State* hL, value* parent, unsigned int index, table_access set) {
+        if (!push_parent(hL, parent, LUA_TTABLE)) {
             return false;
+        }
         lua_insert(hL, -2);
-        const void* tv = lua_topointer(hL, -2);
-        if (!tv)
-            return false;
-        return luadebug::table::set_array(hL, tv, v.index);
+        const void* t = lua_topointer(hL, -2);
+        return t && set(hL, t, index);
     }
 
-    template <>
-    bool assign<TABLE_HASH_VAL>(TABLE_HASH_VAL& v, lua_State* hL, value* parent) {
-        int t = eval(parent, hL);
-        if (t == LUA_TNONE)
-            return false;
-        if (t != LUA_TTABLE)
-            return false;
-        lua_insert(hL, -2);
-        const void* tv = lua_topointer(hL, -2);
-        if (!tv)
-            return false;
-        return luadebug::table::set_hash_v(hL, tv, v.index);
+    static bool assign(TABLE_ARRAY v, lua_State* hL, value* parent) {
+        return assign_table(hL, parent, v.index, table::set_array);
+    }
+
+    static bool assign(TABLE_HASH_VAL v, lua_State* hL, value* parent) {
+        return assign_table(hL, parent, v.index, table::set_hash_v);
     }
 
     bool assign(value* v, lua_State* hL) {

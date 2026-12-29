@@ -415,6 +415,11 @@ local timeout = call(124, "launch", "--lua", arg[1], "--timeout", "1000", "--run
 assert(not timeout[1].success)
 local _, bytes = call(0, "launch", "--lua", arg[1], "--run", target, "binary")
 assert(bytes.binary)
+-- Drain both pipes and the final reply across multiple socket reads.
+local size = 96 * 1024 + 1
+local result, bulk = call(0, "launch", "--lua", arg[1], "--run", target, "output", tostring(size))
+assert(result[1].event == "exited" and result[1].exitCode == 0)
+assert(bulk.stdout:sub(-size) == ("o"):rep(size) and bulk.stderr:sub(-size) == ("e"):rep(size))
 local missed = call(0, "launch", "--lua", arg[1], "--break", "3 if x == 0",
     "-c", "eval x + y", "-c", "locals", target, "demo")
 assert(#missed == 1 and missed[1].event == "exited" and missed[1].exitCode == 0)

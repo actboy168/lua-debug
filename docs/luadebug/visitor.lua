@@ -232,14 +232,6 @@ function visitor.equal(a, b)
 end
 
 ---
----@param v refvalue | light-refvalue
----@return string
---- 将v引用的值转为string
----
-function visitor.tostring(v)
-end
-
----
 ---@param v refvalue
 ---@param new light-refvalue
 ---@return boolean
