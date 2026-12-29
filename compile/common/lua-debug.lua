@@ -21,7 +21,9 @@ lm:executable "lua-debug" {
     deps = "source_bootstrap",
     windows = {
         deps = "source_inject",
+        includes = { "3rd/bee.lua", "3rd/bee.lua/3rd/lua55" },
         sources = {
+            "src/frontend/readstdin_win.cpp",
             "compile/windows/lua-debug.rc"
         }
     },

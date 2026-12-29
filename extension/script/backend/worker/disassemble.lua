@@ -1,54 +1,8 @@
 -- shared disassembly logic, version dispatch
 -- version is always 53/54/55 (luaver.LUAVERSION format)
 
+local lineinfo = require 'backend.worker.lineinfo'
 local modules = {}
-
--- Lua 5.3: lineinfo stores direct line numbers
-local function get_source_line_53(func, pc)
-    if not func.lineinfo or #func.lineinfo == 0 then return nil end
-    local idx = pc + 1
-    if idx <= #func.lineinfo then return func.lineinfo[idx] end
-end
-
--- Lua 5.4+: lineinfo stores signed byte deltas with abslineinfo anchors
-local function get_source_line_54plus(func, pc)
-    if not func.lineinfo or #func.lineinfo == 0 then return nil end
-    local basepc = -1
-    local baseline = func.linedefined or 0
-    if func.abslineinfo and #func.abslineinfo > 0 then
-        if pc < func.abslineinfo[1].pc then
-            basepc = -1
-            baseline = func.linedefined
-        else
-            local i = math.floor(pc / 128) - 1
-            if i < 1 then i = 1 end
-            while i + 1 <= #func.abslineinfo and pc >= func.abslineinfo[i + 1].pc do
-                i = i + 1
-            end
-            basepc = func.abslineinfo[i].pc
-            baseline = func.abslineinfo[i].line
-        end
-    end
-    local line = baseline
-    local cur = basepc
-    while cur < pc do
-        cur = cur + 1
-        if cur > #func.lineinfo then break end
-        local li = func.lineinfo[cur + 1]
-        if li == -128 and func.abslineinfo then
-            for j = 1, #func.abslineinfo do
-                if func.abslineinfo[j].pc > cur then
-                    cur = func.abslineinfo[j].pc
-                    line = func.abslineinfo[j].line
-                    break
-                end
-            end
-        else
-            line = line + li
-        end
-    end
-    return line
-end
 
 local function get_module(version)
     local v = version
@@ -74,7 +28,7 @@ local function disassemble_function(func, version)
         return instructions
     end
 
-    local get_line = version == 53 and get_source_line_53 or get_source_line_54plus
+    local line = func.linedefined
     local extra_arg = mod.precompute(func)
 
     for i = 1, #func.code do
@@ -84,7 +38,7 @@ local function disassemble_function(func, version)
         local opName = mod.OPCODES[d.op + 1] or ("UNKNOWN_%d"):format(d.op)
         local operands = mod.format(d)
         local cmt = mod.comment(opName, d, func, pc, extra_arg[pc])
-        local line = get_line(func, pc)
+        line = lineinfo.nextline(func, i, line)
         local hint = nil
         if opName == "EXTRAARG" or opName == "VARARGPREP" then
             hint = "invalid"
@@ -112,5 +66,4 @@ end
 
 return {
     disassemble_function = disassemble_function,
-    get_source_line = get_source_line,
 }

@@ -80,12 +80,11 @@ local function tryStop(w)
     end
 end
 
-local function initializeWorkerBreakpoints(w, source, breakpoints, content)
+local function initializeWorkerBreakpoints(w, source, breakpoints)
     mgr.workerSend(w, {
         cmd = 'setBreakpoints',
         source = source,
         breakpoints = breakpoints,
-        content = content,
     })
 end
 
@@ -104,7 +103,7 @@ local function initializeWorker(w)
     })
     for key, bp in pairs(config.breakpoints) do
         if type(key) == "string" or (key >> 32) == w then
-            initializeWorkerBreakpoints(w, bp[1], bp[2], bp[3])
+            initializeWorkerBreakpoints(w, bp[1], bp[2])
         end
     end
     mgr.workerSend(w, {
@@ -154,22 +153,6 @@ local function genBreakpointID()
     return breakpointID
 end
 
-local function skipBOM(s)
-    if not s then
-        return
-    end
-    if s:sub(1, 3) == "\xEF\xBB\xBF" then
-        s = s:sub(4)
-    end
-    if s:sub(1, 1) == "#" then
-        local pos = s:find('\n', 2)
-        if pos then
-            s = s:sub(pos + 1)
-        end
-    end
-    return s
-end
-
 local function isValidPath(path)
     local prefix = path:match "^(%a+):"
     return not (prefix and #prefix > 1)
@@ -193,7 +176,6 @@ function request.setBreakpoints(req)
     if invalidPath then
         return
     end
-    local content = skipBOM(args.sourceContent)
     if args.source.sourceReference then
         local sourceReference = args.source.sourceReference
         local w = sourceReference >> 32
@@ -201,21 +183,19 @@ function request.setBreakpoints(req)
         config.breakpoints[sourceReference] = {
             args.source,
             args.breakpoints,
-            content,
         }
         if state == "initialized" then
-            initializeWorkerBreakpoints(w, args.source, args.breakpoints, content)
+            initializeWorkerBreakpoints(w, args.source, args.breakpoints)
         end
     else
         --TODO path 无视大小写？
         config.breakpoints[args.source.path] = {
             args.source,
             args.breakpoints,
-            content,
         }
         if state == "initialized" then
             for w in pairs(mgr.workers()) do
-                initializeWorkerBreakpoints(w, args.source, args.breakpoints, content)
+                initializeWorkerBreakpoints(w, args.source, args.breakpoints)
             end
         end
     end

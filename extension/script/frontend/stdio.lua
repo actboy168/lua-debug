@@ -4,12 +4,18 @@ local proto = require 'common.protocol'
 local STDIN = io.stdin
 local STDOUT = io.stdout
 local peek = subprocess.peek
+local read
 if platform.os == "windows" then
     local windows = require 'bee.windows'
     windows.filemode(STDIN, 'b')
     windows.filemode(STDOUT, 'b')
+    read = require 'frontend.readstdin'
+else
+    STDIN:setvbuf 'no'
+    read = function(n)
+        return STDIN:read(n)
+    end
 end
-STDIN:setvbuf 'no'
 STDOUT:setvbuf 'no'
 
 local function send(v)
@@ -20,7 +26,7 @@ local function recv()
     if n == nil or n == 0 then
         return ""
     end
-    return STDIN:read(n)
+    return read(n)
 end
 
 local m = {}

@@ -23,6 +23,39 @@ local function await(f)
     error("Timed out waiting for debugger I/O", 2)
 end
 
+local function stdioPackets()
+    local sp = require 'bee.subprocess'
+    local first = protocol.send({ seq = 101 }, {})
+    local second = protocol.send({ seq = 102 }, {})
+    assert(#first % 2 == 1 and #second % 2 == 1)
+    -- Simulate the second packet arriving between peek and the first read.
+    local script = ([[
+        local sp = require 'bee.subprocess'
+        local peek = sp.peek
+        local first = true
+        sp.peek = function(file)
+            if first then
+                first = false
+                return %d
+            end
+            return peek(file)
+        end
+        local stdio = require 'frontend.stdio'
+        assert(stdio.recvmsg().seq == 101)
+        assert(stdio.recvmsg().seq == 102)
+        os.exit(0, true)
+    ]]):format(#first)
+    local child <close> = assert(sp.spawn {
+        require("bee.sys").exe_path(), "-e", script,
+        stdin = true, stderr = true, hideWindow = true,
+    })
+    assert(require("bee.windows").filemode(child.stdin, "b"))
+    child.stdin:write(first .. second)
+    child.stdin:close()
+    local errors = child.stderr:read("a")
+    assert(child:wait() == 0, errors)
+end
+
 local function address(protocol, host)
     local fd <close> = assert(socket.create(protocol))
     assert(fd:bind(host, 0))
@@ -175,6 +208,9 @@ for i = 1, 3 do
     ok, value = inbox:pop()
     assert(ok and value == -i)
     assert(not inbox:pop())
+end
+if require("bee.platform").os == "windows" then
+    stdioPackets()
 end
 unix()
 tcp(address("tcp", "127.0.0.1"))

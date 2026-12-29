@@ -4,7 +4,6 @@ const os = require('os');
 const fs = require('fs').promises;
 const configurationProvider = require("./configurationProvider");
 const descriptorFactory = require("./descriptorFactory");
-const trackerFactory = require("./trackerFactory");
 const pickProcess = require("./pickProcess");
 
 function getExtensionDirectory(context) {
@@ -77,7 +76,6 @@ async function activate(context) {
         vscode.debug.registerDebugConfigurationProvider('lua', configurationProvider.initial, vscode.DebugConfigurationProviderTriggerKind.Initial),
         vscode.debug.registerDebugConfigurationProvider('lua', configurationProvider.dynamic, vscode.DebugConfigurationProviderTriggerKind.Dynamic),
         vscode.debug.registerDebugAdapterDescriptorFactory('lua', descriptorFactory),
-        vscode.debug.registerDebugAdapterTrackerFactory('lua', trackerFactory),
         vscode.commands.registerCommand("extension.lua-debug.runEditorContents", (uri) => {
             vscode.debug.startDebugging(vscode.workspace.getWorkspaceFolder(uri), {
                 type: 'lua',

@@ -178,6 +178,15 @@ struct hookmgr {
         if (ar->i_ci == 0) {
             return;
         }
+#    ifdef LUAJIT_VERSION
+        // A C caller such as dofile has no return hook. Check its Lua caller
+        // at the next line, just as for a direct call to a C function.
+        if (!lua_isluafunc(hL, ar)) {
+            last_hook_call_in_c = true;
+            break_openline(hL);
+            return;
+        }
+#    endif
         break_update(hL, lua_debug2ci(hL, ar), ar->event);
 #endif
     }

@@ -204,6 +204,9 @@ local function stackTrace(res, coid, start, levels)
             r.column = 1
             local src = source.create(info.source)
             if source.valid(src) then
+                if not src.lineinfo then
+                    breakpoint.cacheLineInfo(src, depth)
+                end
                 r.line = source.line(src, info.currentline)
                 r.source = source.output(src)
                 r.presentationHint = 'normal'
@@ -473,7 +476,7 @@ function CMD.setBreakpoints(pkg)
     if noDebug or not source.valid(pkg.source) then
         return
     end
-    breakpoint.set_bp(pkg.source, pkg.breakpoints, pkg.content or false)
+    breakpoint.set_bp(pkg.source, pkg.breakpoints)
 end
 
 function CMD.setFunctionBreakpoints(pkg)
@@ -722,12 +725,12 @@ local function event_breakpoint(src, line)
         hookmgr.break_closeline()
         return
     end
-    local bp = breakpoint.hit_bp(src, source.line(src, line))
-    if bp then
+    local ids = breakpoint.hit_bp(src, source.line(src, line))
+    if ids then
         state = 'stopped'
         runLoop {
             reason = 'breakpoint',
-            hitBreakpointIds = { bp.id }
+            hitBreakpointIds = ids,
         }
         return true
     end
@@ -766,6 +769,9 @@ function event.step(line, proto)
     if not debuggeeReady() then return end
     rdebug.getinfo(0, "S", info)
     local src = source.create(info.source)
+    if source.valid(src) and not src.lineinfo then
+        breakpoint.cacheLineInfo(src, 0)
+    end
     breakpoint.gate_instbreak(proto)
     if event_breakpoint(src, line) then
         return
@@ -790,12 +796,12 @@ end
 
 function event.newproto(proto, level)
     if not debuggeeReady() then return end
-    rdebug.getinfo(level, "S", info)
+    if not rdebug.getinfo(level, "S", info) then return end
     local src = source.create(info.source)
     if not source.valid(src) then
         return false
     end
-    return breakpoint.newproto(proto, src, info.linedefined.."-"..info.lastlinedefined)
+    return breakpoint.newproto(proto, src, info.linedefined.."-"..info.lastlinedefined, level)
 end
 
 function event.update()

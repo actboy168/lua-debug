@@ -4,7 +4,7 @@ local source = require 'backend.worker.source'
 local eval = require 'backend.worker.eval'
 local ev = require 'backend.event'
 local hookmgr = require 'luadebug.hookmgr'
-local parser = require 'backend.worker.parser'
+local lineinfo = require 'backend.worker.lineinfo'
 local stdout = require 'backend.worker.stdout'
 
 local currentactive = {}
@@ -15,24 +15,13 @@ local protosById = {}       -- {["{ld}_{lld}_{srcId}"] = proto}
 local waitinstbp = {}       -- {[funcId] = {[pc] = bp}}
 local m = {}
 local enable = false
-local syntaxCompatibility = false
 
-ev.on('initializing', function(config)
-    syntaxCompatibility = config.syntaxCompatibility == true
-end)
-
-local function updateHook()
-    local hasInstBp = next(instbreakpoints) ~= nil or next(waitinstbp) ~= nil
-    if enable then
-        if next(currentactive) == nil and next(waitverify) == nil and not hasInstBp then
-            enable = false
-            hookmgr.break_open(false)
-        end
-    else
-        if next(currentactive) ~= nil or next(waitverify) ~= nil or hasInstBp then
-            enable = true
-            hookmgr.break_open(true)
-        end
+local function updateHook(refresh)
+    local needed = next(currentactive) ~= nil or next(waitverify) ~= nil
+        or next(instbreakpoints) ~= nil or next(waitinstbp) ~= nil
+    if enable ~= needed or (needed and refresh) then
+        enable = needed
+        hookmgr.break_open(needed)
     end
 end
 
@@ -76,8 +65,10 @@ local function updateBreakpoint(src, breakpoints)
     else
         bps = {}
         for _, bp in ipairs(breakpoints) do
-            if bp.verified == true then
-                bps[bp.line] = bp
+            if bp.source == src then
+                local list = bps[bp.line] or {}
+                list[#list + 1] = bp
+                bps[bp.line] = list
             end
         end
     end
@@ -140,13 +131,12 @@ local function valid(bp)
 end
 
 local function verifyBreakpoint(breakpoints)
-    local hits = {}
     for _, bp in ipairs(breakpoints) do
         if not valid(bp) then
             goto continue
         end
         bp.realLine = bp.line
-        bp.statHit = hits[bp.realLine] or 0
+        bp.statHit = 0
         if bp.logMessage then
             local n = 0
             bp.statLog = {}
@@ -163,46 +153,24 @@ local function verifyBreakpoint(breakpoints)
 end
 
 local function verifyBreakpointByLineInfo(src, breakpoints)
-    local lineinfo = src.lineinfo
     for _, bp in ipairs(breakpoints) do
-        if bp.unverified ~= nil then
-            goto continue
-        end
-        if lineinfo then
-            local activeline = lineinfo[bp.line]
-            if not activeline then
-                if not src.startline then
-                    setBreakPointUnverified(bp, "The breakpoint didn't hit a valid line.")
+        if not bp.unverified then
+            local line = src.lineinfo[bp.realLine]
+            if line then
+                if bp.source ~= src or bp.line ~= line then
+                    bp.source = src
+                    bp.line = line
+                    bp.verified = true
+                    ev.emit('breakpoint', 'changed', {
+                        id = bp.id,
+                        line = line,
+                        verified = true,
+                    })
                 end
-                goto continue
+            elseif not src.startline and src.lineinfo["0-0"] then
+                setBreakPointUnverified(bp, "The breakpoint didn't hit a valid line.")
             end
-            bp.line = activeline
         end
-        bp.source = src
-        bp.verified = true
-        ev.emit('breakpoint', 'changed', {
-            id = bp.id,
-            line = bp.line,
-            verified = true,
-        })
-        ::continue::
-    end
-end
-
--- 降级模式：无 lineinfo 时跳过行号校正，直接标记断点为 verified
-local function verifyBreakpointWithoutLineInfo(src, breakpoints)
-    for _, bp in ipairs(breakpoints) do
-        if bp.unverified ~= nil then
-            goto continue
-        end
-        bp.source = src
-        bp.verified = true
-        ev.emit('breakpoint', 'changed', {
-            id = bp.id,
-            line = bp.line,
-            verified = true,
-        })
-        ::continue::
     end
 end
 
@@ -215,85 +183,37 @@ function m.find(src, currentline)
     return currentBP[currentline]
 end
 
-local function parserInlineLineinfo(src)
-    local old = parser(src.content, syntaxCompatibility)
-    if not old then
+-- Read the line tables while the function is on the target stack.
+function m.cacheLineInfo(src, level, key)
+    if src.lineinfo and (src.lineinfo["0-0"] or src.lineinfo[key]) then
         return
     end
-    local new = {}
-    local diff = src.startline - 1
-    for k, v in pairs(old) do
-        if type(k) == "number" then
-            new[k + diff] = v + diff
-        else
-            local newv = {}
-            for l in pairs(v) do newv[l + diff] = true end
-            if k == "0-0" then
-                new[k] = newv
-            else
-                local s, e = k:match "^(%d+)-(%d+)$"
-                s = tonumber(s) + 1
-                e = tonumber(e) + 1
-                new[("%d-%d"):format(s, e)] = newv
-            end
-        end
+    local protos = rdebug.lineinfo(level)
+    if protos then
+        src.lineinfo = src.lineinfo or {}
+        lineinfo.collect(protos, src.startline, src.lineinfo)
     end
-    return new
 end
 
-local function calcLineInfo(src, content)
+local function applyBreakpoints(src, breakpoints)
     if not src.lineinfo then
-        if src.content then
-            src.lineinfo = parserInlineLineinfo(src)
-        elseif content then
-            src.lineinfo = parser(content, syntaxCompatibility)
-        elseif src.sourceReference then
-            src.lineinfo = parser(source.getCode(src.sourceReference), syntaxCompatibility)
-        end
+        return
     end
-    return src.lineinfo
+    if not src.startline and src.lineinfo["0-0"] then
+        waitverify[bpClientKey(src)] = nil
+    end
+    verifyBreakpointByLineInfo(src, breakpoints)
+    updateBreakpoint(src, breakpoints)
 end
 
-local function cantVerifyBreakpoints(breakpoints)
-    for _, bp in ipairs(breakpoints) do
-        setBreakPointUnverified(bp, "The source file has no line information.")
-    end
-end
-
-function m.set_bp(clientsrc, breakpoints, content)
+function m.set_bp(clientsrc, breakpoints)
     verifyBreakpoint(breakpoints)
-
-    local srcarray = source.c2s(clientsrc)
-    if srcarray then
-        local ok = false
-        for _, src in ipairs(srcarray) do
-            if calcLineInfo(src, content) then
-                ok = true
-            end
-        end
-        if ok then
-            for _, src in ipairs(srcarray) do
-                verifyBreakpointByLineInfo(src, breakpoints)
-                updateBreakpoint(src, breakpoints)
-            end
-        elseif content == false then
-            -- 降级路径：前端已上报但 sourceContent 为空
-            for _, src in ipairs(srcarray) do
-                verifyBreakpointWithoutLineInfo(src, breakpoints)
-                updateBreakpoint(src, breakpoints)
-            end
-        else
-            cantVerifyBreakpoints(breakpoints)
-        end
-        waitverify[bpClientKey(clientsrc)] = nil
-        updateHook()
-    else
-        waitverify[bpClientKey(clientsrc)] = {
-            breakpoints = breakpoints,
-            content = content,
-        }
-        updateHook()
+    waitverify[bpClientKey(clientsrc)] = #breakpoints > 0 and breakpoints or nil
+    for _, src in ipairs(source.c2s(clientsrc) or {}) do
+        applyBreakpoints(src, breakpoints)
     end
+    -- The paused function may now need a line hook even if hooks were on.
+    updateHook(true)
 end
 
 function m.exec(bp)
@@ -329,7 +249,8 @@ function m.exec(bp)
     return true
 end
 
-function m.newproto(proto, src, key)
+function m.newproto(proto, src, key, level)
+    m.cacheLineInfo(src, level, key)
     src.protos[proto] = key
     if rdebug.currentpc then
         local funcId = key .. "_" .. bpClientKey(src)
@@ -352,27 +273,12 @@ function m.newproto(proto, src, key)
             updateHook()
         end
     end
-    local bpkey = bpClientKey(src)
-    local wv = waitverify[bpkey]
-    if wv then
-        if not wv.content then
-            waitverify[bpkey] = nil
-        end
-        if not calcLineInfo(src, wv.content) then
-            if wv.content == false then
-                -- 降级路径：前端已上报但 sourceContent 为空
-                verifyBreakpointWithoutLineInfo(src, wv.breakpoints)
-                updateBreakpoint(src, wv.breakpoints)
-                return
-            end
-            cantVerifyBreakpoints(wv.breakpoints)
-            return
-        end
-        verifyBreakpointByLineInfo(src, wv.breakpoints)
-        updateBreakpoint(src, wv.breakpoints)
-        return
+    local pending = waitverify[bpClientKey(src)]
+    if pending then
+        applyBreakpoints(src, pending)
+    else
+        updateBreakpoint(src)
     end
-    updateBreakpoint(src)
 end
 
 local funcs = {}
@@ -397,10 +303,18 @@ function m.set_funcbp(breakpoints)
 end
 
 function m.hit_bp(src, currentline)
-    local bp = m.find(src, currentline)
-    if bp and m.exec(bp) then
-        return bp
+    local list = m.find(src, currentline)
+    if not list then
+        return
     end
+    local ids
+    for _, bp in ipairs(list) do
+        if m.exec(bp) then
+            ids = ids or {}
+            ids[#ids + 1] = bp.id
+        end
+    end
+    return ids
 end
 
 function m.hit_funcbp(func)
@@ -536,7 +450,6 @@ ev.on('terminated', function()
     waitinstbp = {}
     info = {}
     enable = false
-    syntaxCompatibility = false
     hookmgr.break_open(false)
     if hookmgr.instbreak_open then
         hookmgr.instbreak_open(false)

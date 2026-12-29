@@ -104,14 +104,6 @@ local function codeReference(s)
     return hash
 end
 
-local function splitline(source)
-    local path, line, content = source:match "^--@([^:]+):(%d+)\n(.*)$"
-    if path and line and content then
-        return path, tonumber(line), content
-    end
-    return source:sub(2)
-end
-
 local function create(source)
     local h = source:sub(1, 1)
     if h == '@' then
@@ -130,8 +122,8 @@ local function create(source)
         -- TODO
         return {}
     else
-        local serverPath, line, content = splitline(source)
-        if serverPath and line and content then
+        local serverPath, line = source:match "^--@([^\r\n]+):(%d+)\r?\n"
+        if serverPath then
             local skip, clientPath = serverPathToClientPath(serverPath)
             if skip then
                 return {
@@ -141,8 +133,7 @@ local function create(source)
             return {
                 path = clientPath,
                 protos = {},
-                startline = line,
-                content = content
+                startline = tonumber(line),
             }
         end
         return {

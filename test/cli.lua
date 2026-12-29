@@ -57,6 +57,8 @@ local function interactive(version)
         return msg
     end
     assert(command().reason == "entry")
+    -- Hooks are already enabled for another file when we add the local breakpoint.
+    command("break test/cli/module.lua:3")
     command("break 6")
     command("break " .. target .. ":3 if y == 2")
     assert(command("continue").frame.line == 6)
@@ -90,6 +92,39 @@ local function interactive(version)
     check(p, 0)
 end
 
+local function activeLines(version)
+    local path = "test/cli/lines.lua"
+    local args = {
+        "--lua", version, "--break", "test/cli/dynamic.lua:2",
+        "--break", "3", "--break", "13", "--break", "19",
+        -- All three resolve to line 9. The last condition must not mask the others.
+        "--break", "9", "--break", "8", "--break", "7 if false",
+    }
+    -- Lua 5.2-5.4 fold the break into the test, so line 3 moves to line 5.
+    local folded = version == "lua52" or version == "lua53" or version == "lua54"
+    local expected = { folded and 5 or 3, 9, 3, 14, 19 }
+    for _ = 1, #expected do
+        table.insert(args, "-c")
+        table.insert(args, "continue")
+    end
+    table.insert(args, path)
+    local replies = batch(0, table.unpack(args))
+    for i, line in ipairs(expected) do
+        assert(replies[i].reason == "breakpoint" and replies[i].frame.line == line)
+        if line == 9 then
+            local ids = replies[i].hitBreakpointIds
+            assert(#ids == 2 and ids[1] ~= ids[2])
+        end
+    end
+    assert(replies[#expected + 1].event == "exited")
+    if version == "luajit" then
+        -- No source breakpoint hook is active while stepping over dofile.
+        local step = batch(0, "--lua", version, "--break", "18",
+            "-c", "clear 18", "-c", "next", "-c", "continue", path)
+        assert(step[3].reason == "step" and step[3].frame.line == 19)
+    end
+end
+
 local function test(version)
     local r, output = batch(0, "--lua", version, "--break", "3 if x == 40",
         "-c", "eval x + y", "-c", "continue", target, "args", "-e", "two words", "")
@@ -108,6 +143,7 @@ local function test(version)
     end
     assert(failure[#failure].event == "exited" and failure[#failure].exitCode == 1)
     interactive(version)
+    activeLines(version)
     if version ~= "lua51" and version ~= "luajit" then
         local co = batch(0, "--lua", version, "--break", "23",
             "-c", "frame 3", "-c", "eval n", "-c", "frame 1", "-c", "eval n", "-c", "continue", target, "coroutine")
@@ -121,6 +157,12 @@ if #arg == 0 then
 end
 for _, version in ipairs(arg) do
     test(version)
+end
+
+do
+    local run = "assert(loadfile('test/breakpoint.lua'))(table.unpack(arg, 3)); os.exit(0, true)"
+    local p <close> = assert(sp.spawn { cli, "-e", run, arg, hideWindow = true })
+    check(p, 0)
 end
 
 local bad = batch(2, "--unknown", target)

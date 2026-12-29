@@ -856,6 +856,91 @@ namespace luadebug::visitor {
         return 2;
     }
 
+    // Breakpoints and disassembly use the same line data, indexed like code.
+    static void read_lineinfo(luadbg_State* L, Proto* p) {
+#ifdef LUAJIT_VERSION
+        luadbg_pushinteger(L, p->firstline);
+        luadbg_setfield(L, -2, "linedefined");
+        luadbg_pushinteger(L, p->firstline ? p->firstline + p->numline : 0);
+        luadbg_setfield(L, -2, "lastlinedefined");
+        const void* info = proto_lineinfo(p);
+        const BCPos n    = info ? p->sizebc - 1 : 0;
+        luadbg_createtable(L, n, 0);
+        for (BCPos i = 0; i < n; ++i) {
+            int offset = p->numline < 256     ? static_cast<const uint8_t*>(info)[i]
+                         : p->numline < 65536 ? static_cast<const uint16_t*>(info)[i]
+                                              : static_cast<const uint32_t*>(info)[i];
+            luadbg_pushinteger(L, p->firstline + offset);
+            luadbg_rawseti(L, -2, i + 1);
+        }
+#else
+        luadbg_pushinteger(L, p->linedefined);
+        luadbg_setfield(L, -2, "linedefined");
+        luadbg_pushinteger(L, p->lastlinedefined);
+        luadbg_setfield(L, -2, "lastlinedefined");
+#    if LUA_VERSION_NUM >= 505
+        luadbg_pushinteger(L, isvararg(p) ? 1 : 0);
+#    else
+        luadbg_pushinteger(L, p->is_vararg);
+#    endif
+        luadbg_setfield(L, -2, "is_vararg");
+#    if LUA_VERSION_NUM >= 504
+        luadbg_createtable(L, 0, p->sizeabslineinfo);
+        for (int i = 0; i < p->sizeabslineinfo; ++i) {
+            luadbg_pushinteger(L, p->abslineinfo[i].line);
+            luadbg_rawseti(L, -2, p->abslineinfo[i].pc + 1);
+        }
+        luadbg_setfield(L, -2, "abslineinfo");
+#    endif
+        luadbg_createtable(L, p->sizelineinfo, 0);
+        for (int i = 0; i < p->sizelineinfo; ++i) {
+            luadbg_pushinteger(L, p->lineinfo[i]);
+            luadbg_rawseti(L, -2, i + 1);
+        }
+#endif
+        luadbg_setfield(L, -2, "lineinfo");
+    }
+
+    static void collect_lineinfo(luadbg_State* L, Proto* p, int& count) {
+        luadbg_createtable(L, 0, 5);
+        read_lineinfo(L, p);
+        luadbg_rawseti(L, -2, ++count);
+#ifdef LUAJIT_VERSION
+        if (p->flags & PROTO_CHILD) {
+            for (ptrdiff_t i = 0, n = p->sizekgc; i < n; ++i) {
+                GCobj* o = proto_kgc(p, -1 - i);
+                if (o->gch.gct == ~LJ_TPROTO) {
+                    collect_lineinfo(L, gco2pt(o), count);
+                }
+            }
+        }
+#else
+        for (int i = 0; i < p->sizep; ++i) {
+            Proto* child = p->p[i];
+            // A binary chunk can contain functions from different source files.
+            if (child->source == p->source || (child->source && p->source && strcmp(getstr(child->source), getstr(p->source)) == 0)) {
+                collect_lineinfo(L, child, count);
+            }
+        }
+#endif
+    }
+
+    static int visitor_lineinfo(luadbg_State* L, lua_State* hL, protected_area& area) {
+        int level = area.checkinteger<int>(L, 1);
+        lua_Debug ar;
+        if (!lua_getstack(hL, level, &ar) || !ar.i_ci) {
+            return 0;
+        }
+        Proto* p = lua_ci2proto(lua_debug2ci(hL, &ar));
+        if (!p) {
+            return 0;
+        }
+        luadbg_newtable(L);
+        int count = 0;
+        collect_lineinfo(L, p, count);
+        return 1;
+    }
+
     static int visitor_getinfo(luadbg_State* L, lua_State* hL, protected_area& area) {
         auto options = area.checkstring(L, 2);
         if (luadbg_type(L, 3) != LUA_TTABLE) {
@@ -1093,20 +1178,11 @@ namespace luadebug::visitor {
             return 1;
         }
         luadbg_createtable(L, 0, 12);
+        read_lineinfo(L, p);
         luadbg_pushinteger(L, p->numparams);
         luadbg_setfield(L, -2, "numparams");
-#    if LUA_VERSION_NUM >= 505
-        luadbg_pushinteger(L, isvararg(p) ? 1 : 0);
-#    else
-        luadbg_pushinteger(L, p->is_vararg);
-#    endif
-        luadbg_setfield(L, -2, "is_vararg");
         luadbg_pushinteger(L, p->maxstacksize);
         luadbg_setfield(L, -2, "maxstacksize");
-        luadbg_pushinteger(L, p->linedefined);
-        luadbg_setfield(L, -2, "linedefined");
-        luadbg_pushinteger(L, p->lastlinedefined);
-        luadbg_setfield(L, -2, "lastlinedefined");
         luadbg_pushinteger(L, p->sizecode);
         luadbg_setfield(L, -2, "sizecode");
         luadbg_pushinteger(L, p->sizeupvalues);
@@ -1146,30 +1222,6 @@ namespace luadebug::visitor {
             luadbg_rawseti(L, -2, i + 1);
         }
         luadbg_setfield(L, -2, "k");
-        // lineinfo
-        luadbg_createtable(L, p->sizelineinfo, 0);
-        for (int i = 0; i < p->sizelineinfo; i++) {
-#    if LUA_VERSION_NUM >= 504
-            luadbg_pushinteger(L, (int)(signed char)p->lineinfo[i]);
-#    else
-            luadbg_pushinteger(L, p->lineinfo[i]);
-#    endif
-            luadbg_rawseti(L, -2, i + 1);
-        }
-        luadbg_setfield(L, -2, "lineinfo");
-#    if LUA_VERSION_NUM >= 504
-        // abslineinfo
-        luadbg_createtable(L, p->sizeabslineinfo, 0);
-        for (int i = 0; i < p->sizeabslineinfo; i++) {
-            luadbg_createtable(L, 2, 0);
-            luadbg_pushinteger(L, p->abslineinfo[i].pc);
-            luadbg_setfield(L, -2, "pc");
-            luadbg_pushinteger(L, p->abslineinfo[i].line);
-            luadbg_setfield(L, -2, "line");
-            luadbg_rawseti(L, -2, i + 1);
-        }
-        luadbg_setfield(L, -2, "abslineinfo");
-#    endif
         // upvalues
         luadbg_createtable(L, p->sizeupvalues, 0);
         for (int i = 0; i < p->sizeupvalues; i++) {
@@ -1314,6 +1366,7 @@ namespace luadebug::visitor {
             { "assign", protected_call<visitor_assign> },
             { "assign_field", protected_call<visitor_assign_field> },
             { "getinfo", protected_call<visitor_getinfo> },
+            { "lineinfo", protected_call<visitor_lineinfo> },
             { "load", protected_call<visitor_load> },
             { "eval", protected_call<visitor_eval> },
             { "watch", protected_call<visitor_watch> },
