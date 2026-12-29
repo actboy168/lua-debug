@@ -472,6 +472,28 @@ function CMD.evaluate(pkg)
     }
 end
 
+function CMD.breakpointLocations(pkg)
+    local lines = {}
+    for _, src in ipairs(source.c2s(pkg.source) or {}) do
+        local lineinfo = src.lineinfo
+        -- VS Code queries one line at a time. For ranges, only visit known
+        -- lines and skip entries that redirect a breakpoint to a later line.
+        if pkg.first == pkg.last then
+            if lineinfo and lineinfo[pkg.first] == pkg.first then
+                lines[1] = pkg.first
+                break
+            end
+        elseif lineinfo then
+            for line, target in pairs(lineinfo) do
+                if target == line and line >= pkg.first and line <= pkg.last then
+                    lines[#lines + 1] = line
+                end
+            end
+        end
+    end
+    sendToMaster 'breakpointLocations' { seq = pkg.seq, lines = lines }
+end
+
 function CMD.setBreakpoints(pkg)
     if noDebug or not source.valid(pkg.source) then
         return
@@ -526,28 +548,22 @@ function CMD.run()
     hookmgr.step_cancel()
 end
 
-function CMD.stepOver()
-    if noDebug then
-        return
-    end
-    state = 'stepOver'
-    hookmgr.step_over()
-end
+local stepHooks = {
+    next = hookmgr.step_over,
+    stepIn = hookmgr.step_in,
+    stepOut = hookmgr.step_out,
+}
+local stepFrom = {}
 
-function CMD.stepIn()
+function CMD.step(pkg)
     if noDebug then
         return
     end
-    state = 'stepIn'
-    hookmgr.step_in()
-end
-
-function CMD.stepOut()
-    if noDebug then
-        return
+    if pkg.instruction then
+        rdebug.getinfo(0, "Sl", stepFrom)
     end
-    state = 'stepOut'
-    hookmgr.step_out()
+    state = 'stepping'
+    stepHooks[pkg.command](pkg.instruction)
 end
 
 function CMD.restartFrame()
@@ -767,14 +783,20 @@ end
 
 function event.step(line, proto)
     if not debuggeeReady() then return end
-    rdebug.getinfo(0, "S", info)
+    rdebug.getinfo(0, line and "S" or "Sl", info)
+    -- An instruction step also checks line breakpoints when entering a new line.
+    if not line and (info.source ~= stepFrom.source or info.currentline ~= stepFrom.currentline) then
+        line = info.currentline
+    end
     local src = source.create(info.source)
     if source.valid(src) and not src.lineinfo then
         breakpoint.cacheLineInfo(src, 0)
     end
-    breakpoint.gate_instbreak(proto)
-    if event_breakpoint(src, line) then
-        return
+    if line then
+        breakpoint.gate_instbreak(proto)
+        if event_breakpoint(src, line) then
+            return
+        end
     end
     if not source.valid(src) then
         return
@@ -782,7 +804,7 @@ function event.step(line, proto)
     workerThreadUpdate()
     if state == 'running' then
         return
-    elseif state == 'stepOver' or state == 'stepOut' or state == 'stepIn' then
+    elseif state == 'stepping' then
         state = 'stopped'
         stopReason = 'step'
         hookmgr.step_cancel()
@@ -809,7 +831,7 @@ function event.update()
     workerThreadUpdate()
 end
 
-function event.instbp(proto)
+function event.instbp(step, proto)
     if not debuggeeReady() then return end
     if proto and rdebug.currentpc then
         local curpc = rdebug.currentpc(0)
@@ -821,8 +843,12 @@ function event.instbp(proto)
                     reason = 'instruction breakpoint',
                     hitBreakpointIds = { bp.id }
                 }
+                return
             end
         end
+    end
+    if step then
+        event.step(nil, proto)
     end
 end
 

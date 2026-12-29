@@ -233,28 +233,32 @@ struct hookmgr {
     int step_current_level = 0;
     int step_target_level  = 0;
     int step_mask          = 0;
+    int step_unit          = LUA_MASKLINE;
 
-    void step_in(lua_State* hL) {
+    void step_in(lua_State* hL, bool instruction) {
         step_current_level = 0;
         step_target_level  = 0;
         stepL              = 0;
+        step_unit          = instruction ? LUA_MASKCOUNT : LUA_MASKLINE;
 #if LUA_VERSION_NUM >= 504
-        step_hookmask(hL, LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE);
+        step_hookmask(hL, LUA_MASKCALL | LUA_MASKRET | step_unit);
 #else
-        step_hookmask(hL, LUA_MASKLINE);
+        step_hookmask(hL, step_unit);
 #endif
     }
-    void step_out(lua_State* hL) {
+    void step_out(lua_State* hL, bool instruction) {
         step_current_level = lua_stacklevel(hL);
         step_target_level  = step_current_level - 1;
         stepL              = hL;
+        step_unit          = instruction ? LUA_MASKCOUNT : LUA_MASKLINE;
         step_hookmask(hL, LUA_MASKCALL | LUA_MASKRET);
     }
-    void step_over(lua_State* hL) {
+    void step_over(lua_State* hL, bool instruction) {
         step_current_level = lua_stacklevel(hL);
         step_target_level  = step_current_level;
         stepL              = hL;
-        step_hookmask(hL, LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE);
+        step_unit          = instruction ? LUA_MASKCOUNT : LUA_MASKLINE;
+        step_hookmask(hL, LUA_MASKCALL | LUA_MASKRET | step_unit);
     }
     void step_cancel(lua_State* hL) {
         step_current_level = 0;
@@ -262,37 +266,18 @@ struct hookmgr {
         stepL              = 0;
         step_hookmask(hL, 0);
     }
+    void step_level(lua_State* hL, int level) {
+        step_current_level = level;
+        step_hookmask(hL, LUA_MASKCALL | LUA_MASKRET | (level <= step_target_level ? step_unit : 0));
+    }
     void step_hook_call(lua_State* hL, lua_Debug* ar) {
 #ifdef LUAJIT_VERSION
         // because luajit enter the hook when call c function but not enter hook when return c funtion,so skip c function
         if (!lua_isluafunc(hL, ar))
             return;
 #endif
-        step_current_level++;
-        if (step_current_level > step_target_level) {
-            step_hookmask(hL, LUA_MASKCALL | LUA_MASKRET);
-        } else {
-            step_hookmask(hL, LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE);
-        }
+        step_level(hL, step_current_level + 1);
     }
-    void step_hook_return(lua_State* hL, lua_Debug* ar) {
-        step_current_level = lua_stacklevel(hL) - 1;
-        if (step_current_level > step_target_level) {
-            step_hookmask(hL, LUA_MASKCALL | LUA_MASKRET);
-        } else {
-            step_hookmask(hL, LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE);
-        }
-    }
-#ifdef LUAJIT_VERSION
-    void step_hook_line(lua_State* hL, lua_Debug* ar) {
-        step_current_level = lua_stacklevel(hL);
-        if (step_current_level > step_target_level) {
-            step_hookmask(hL, LUA_MASKCALL | LUA_MASKRET);
-        } else {
-            step_hookmask(hL, LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE);
-        }
-    }
-#endif
     void step_hookmask(lua_State* hL, int mask) {
         if (step_mask != mask) {
             step_mask = mask;
@@ -412,7 +397,7 @@ struct hookmgr {
             }
             if (stepL == hL) {
                 if (step_mask & LUA_MASKRET) {
-                    step_hook_line(hL, ar);
+                    step_level(hL, lua_stacklevel(hL));
                 }
             }
             if (!((step_mask & LUA_MASKLINE) && (!stepL || stepL == hL)) && !(break_mask & LUA_MASKLINE))
@@ -456,7 +441,7 @@ struct hookmgr {
             }
             if (stepL == hL) {
                 if (step_mask & LUA_MASKRET) {
-                    step_hook_return(hL, ar);
+                    step_level(hL, lua_stacklevel(hL) - 1);
                 }
             }
 #if LUA_VERSION_NUM >= 504
@@ -467,23 +452,14 @@ struct hookmgr {
 #endif
             return;
         case LUA_HOOKCOUNT:
-#if LUA_VERSION_NUM >= 503
-            if (instbreak_mask) {
-                CallInfo* ci = ar->i_ci;
-                Proto* p     = lua_ci2proto(ci);
-                if (p) {
-                    push_callback(L);
-                    luadebug::debughost::set(L, hL);
-                    luadbg_pushstring(L, "instbp");
-                    luadbg_pushlightuserdata(L, p);
-                    if (luadbg_pcall(L, 2, 0, 0) != LUADBG_OK) {
-                        luadbg_pop(L, 1);
-                    }
-                }
+#ifdef LUAJIT_VERSION
+            if (!(step_mask & LUA_MASKCOUNT)) {
+                updatehookmask(hL);
+                return;
             }
 #endif
             update_hook(hL);
-            return;
+            break;
 #if defined(LUA_HOOKEXCEPTION)
         case LUA_HOOKEXCEPTION:
             exception_hook(hL, ar);
@@ -499,39 +475,31 @@ struct hookmgr {
         }
         push_callback(L);
         luadebug::debughost::set(L, hL);
-        if ((step_mask & LUA_MASKLINE) && (!stepL || stepL == hL)) {
-            luadbg_pushstring(L, "step");
-            luadbg_pushinteger(L, ar->currentline);
-#if LUA_VERSION_NUM >= 503
-            {
-                CallInfo* ci = ar->i_ci;
-                Proto* p     = lua_ci2proto(ci);
-                luadbg_pushlightuserdata(L, p);
-            }
-#else
-            luadbg_pushnil(L);
-#endif
-            if (luadbg_pcall(L, 3, 0, 0) != LUADBG_OK) {
-                luadbg_pop(L, 1);
-                return;
-            }
+        const bool count = ar->event == LUA_HOOKCOUNT;
+        const bool step  = (step_mask & (count ? LUA_MASKCOUNT : LUA_MASKLINE)) && (!stepL || stepL == hL);
+        if (count) {
+            luadbg_pushstring(L, "instbp");
+            luadbg_pushboolean(L, step);
         } else {
-            luadbg_pushstring(L, "bp");
+            luadbg_pushstring(L, step ? "step" : "bp");
             luadbg_pushinteger(L, ar->currentline);
-#if LUA_VERSION_NUM >= 503
-            {
-                CallInfo* ci = ar->i_ci;
-                Proto* p     = lua_ci2proto(ci);
-                luadbg_pushlightuserdata(L, p);
-            }
-#else
-            luadbg_pushnil(L);
-#endif
-            if (luadbg_pcall(L, 3, 0, 0) != LUADBG_OK) {
-                luadbg_pop(L, 1);
-                return;
-            }
         }
+#if LUA_VERSION_NUM >= 503
+        luadbg_pushlightuserdata(L, lua_ci2proto(ar->i_ci));
+#else
+        luadbg_pushnil(L);
+#endif
+        if (luadbg_pcall(L, 3, 0, 0) != LUADBG_OK) {
+            luadbg_pop(L, 1);
+        }
+#ifdef LUAJIT_VERSION
+        // LuaJIT re-reads the line mask after the count hook. Restore it on
+        // the next instruction so a switch to line stepping doesn't stop twice.
+        if (count && (lua_gethookmask(hL) & LUA_MASKLINE)) {
+            int mask = lua_gethookmask(hL) | exception_mask | thread_mask | LUA_MASKCOUNT;
+            sethook(hL, (lua_Hook)sc_full_hook->data, mask & ~LUA_MASKLINE, 1);
+        }
+#endif
     }
 
     void idle_hook(lua_State* hL, lua_Debug* ar) {
@@ -567,17 +535,16 @@ struct hookmgr {
     }
 
     void updatehookmask(lua_State* hL) {
-        int mask = break_mask | funcbp_mask;
+        int mask = break_mask | funcbp_mask | instbreak_mask;
         if (!stepL || stepL == hL) {
             mask |= step_mask;
-        }
-        int count = 0;
-        if (instbreak_mask) {
-            mask |= LUA_MASKCOUNT;
-            count = 1;
+            // A count hook runs before the line hook for the same instruction.
+            if (step_mask & LUA_MASKCOUNT) {
+                mask &= ~LUA_MASKLINE;
+            }
         }
         if (mask) {
-            sethook(hL, (lua_Hook)sc_full_hook->data, mask | exception_mask | thread_mask, count);
+            sethook(hL, (lua_Hook)sc_full_hook->data, mask | exception_mask | thread_mask, (mask & LUA_MASKCOUNT) ? 1 : 0);
         } else if (update_mask) {
             sethook(hL, (lua_Hook)sc_idle_hook->data, update_mask | exception_mask | thread_mask, 0xfffff);
         } else if (exception_mask | thread_mask) {
@@ -728,17 +695,17 @@ static int funcbp_open(luadbg_State* L) {
 }
 
 static int step_in(luadbg_State* L) {
-    hookmgr::get_self(L)->step_in(luadebug::debughost::get(L));
+    hookmgr::get_self(L)->step_in(luadebug::debughost::get(L), luadbg_toboolean(L, 1));
     return 0;
 }
 
 static int step_out(luadbg_State* L) {
-    hookmgr::get_self(L)->step_out(luadebug::debughost::get(L));
+    hookmgr::get_self(L)->step_out(luadebug::debughost::get(L), luadbg_toboolean(L, 1));
     return 0;
 }
 
 static int step_over(luadbg_State* L) {
-    hookmgr::get_self(L)->step_over(luadebug::debughost::get(L));
+    hookmgr::get_self(L)->step_over(luadebug::debughost::get(L), luadbg_toboolean(L, 1));
     return 0;
 }
 

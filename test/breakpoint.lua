@@ -1,13 +1,61 @@
--- The CLI hides successful breakpoint verification. Check the DAP events
--- directly, while the target is still paused outside the loaded module.
+-- Check requests and events that the CLI does not expose directly.
 local newSession = require 'frontend.cli.session'
 local fs = require 'bee.filesystem'
 local time = require 'bee.time'
+
+local function receive(s)
+    while time.monotonic() < s.deadline do
+        local msg = s.socket.recvmsg()
+        if msg then
+            return msg
+        end
+        s.socket.update(10)
+    end
+    error("Timed out waiting for a DAP message")
+end
+
+local function checkMemory(s, enabled)
+    local scopes = s:request("scopes", { frameId = s.frame.id }).scopes
+    assert(scopes[1].name == "Local")
+    local ref = scopes[1].variablesReference
+    local memory
+    for _, var in ipairs(s:request("variables", { variablesReference = ref }).variables) do
+        if var.name == "code" then
+            memory = var.memoryReference
+        end
+    end
+    s:request("readMemory", { memoryReference = assert(memory), offset = 1, count = 3 })
+    s:send("setVariable", { variablesReference = ref, name = "code", value = "'updated'" })
+    local seen = false
+    while true do
+        local msg = receive(s)
+        if msg.event == "memory" then
+            local body = msg.body
+            assert(not seen and body.memoryReference == memory and body.offset == 1 and body.count == 3)
+            seen = true
+        elseif msg.request_seq == s.seq then
+            assert(msg.success and seen == enabled)
+            return
+        end
+    end
+end
 
 local function test(s, version, output, start)
     local cwd = fs.current_path():string()
     local program = cwd .. "/test/cli/lines.lua"
     s.deadline = time.monotonic() + 10000
+    local memoryEvents = start == 21
+    local request = s.request
+    function s:request(command, args)
+        if command ~= "initialize" then
+            return request(self, command, args)
+        end
+        args.supportsMemoryReferences = true
+        args.supportsMemoryEvent = memoryEvents
+        local caps = request(self, command, args)
+        assert(caps.supportsBreakpointLocationsRequest and caps.supportsSteppingGranularity)
+        return caps
+    end
     s:launch {
         request = "launch", type = "lua", console = "internalConsole",
         program = program, cwd = cwd, workspaceFolder = cwd,
@@ -27,9 +75,24 @@ local function test(s, version, output, start)
         s:request("stepIn", { threadId = s.threadId })
         s:waitForStop()
     end
+    checkMemory(s, memoryEvents)
+
+    local module = { path = cwd .. "/test/cli/module.lua" }
+    local locations = s:request("breakpointLocations", {
+        source = module, line = 2, endLine = 3,
+    }).breakpoints
+    assert(#locations == 1 and locations[1].line == 3)
+    -- Line 2 resolves to 3 when setting a breakpoint, but isn't executable.
+    assert(#s:request("breakpointLocations", { source = module, line = 2 }).breakpoints == 0)
+
+    local before = s.frame.instructionPointerReference
+    s:request(start == 21 and "next" or "stepIn", { threadId = s.threadId, granularity = "instruction" })
+    local step = s:waitForStop()
+    assert(step.reason == "step" and step.frame.line == 21)
+    assert(not before or step.frame.instructionPointerReference ~= before)
 
     local bps = s:request("setBreakpoints", {
-        source = { path = cwd .. "/test/cli/module.lua" },
+        source = module,
         breakpoints = {
             { line = 3 },
             { line = 2, hitCondition = "== 2" },
@@ -41,11 +104,8 @@ local function test(s, version, output, start)
         pending[bp.id] = true
     end
     while next(pending) do
-        assert(time.monotonic() < s.deadline, "Verification waited for the next call")
-        local msg = s.socket.recvmsg()
-        if not msg then
-            s.socket.update(10)
-        elseif msg.event == "breakpoint" then
+        local msg = receive(s)
+        if msg.event == "breakpoint" then
             local bp = msg.body.breakpoint
             assert(bp.verified and bp.line == 3, bp.message)
             pending[bp.id] = nil
@@ -64,6 +124,11 @@ local function test(s, version, output, start)
                 instructionCount = 2,
             }).instructions
             assert(code[1].line == stop.frame.line)
+        end
+        if i == 1 then
+            s:request("stepOut", { threadId = s.threadId, granularity = "instruction" })
+            local caller = s:waitForStop()
+            assert(caller.reason == "step" and caller.frame.line == 21)
         end
     end
 end

@@ -98,6 +98,9 @@ function event.continued(body)
 end
 
 function event.memory(body)
+    if not mgr.getClient().supportsMemoryEvent then
+        return
+    end
     mgr.clientSend {
         type = 'event',
         seq = mgr.newSeq(),

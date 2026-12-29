@@ -33,9 +33,9 @@
 | supportsWriteMemoryRequest            |    🟩    |
 | supportsDisassembleRequest            |    🟩    |
 | supportsCancelRequest                 |    🟨    |
-| supportsBreakpointLocationsRequest    |    🟨    |
+| supportsBreakpointLocationsRequest    |    🟩    |
 | supportsClipboardContext              |    🟩    |
-| supportsSteppingGranularity           |    🟥    |
+| supportsSteppingGranularity           |    🟩    |
 | supportsInstructionBreakpoints        |    🟩    |
 | supportsExceptionFilterOptions        |    🟩    |
 | supportsSingleThreadExecutionRequests |    🟥    |
@@ -51,7 +51,7 @@
 | supportsMemoryReferences            |    🟩    |
 | supportsProgressReporting           |    🟨    |
 | supportsInvalidatedEvent            |    🟩    |
-| supportsMemoryEvent                 |    🟥    |
+| supportsMemoryEvent                 |    🟩    |
 | supportsArgsCanBeInterpretedByShell |    🟩    |
 | supportsStartDebuggingRequest       |    🟥    |
 | supportsANSIStyling                 |    🟩    |
@@ -59,3 +59,7 @@
 * 🟩 Already supported.
 * 🟨 LuaDebug is not implemented.
 * 🟥 VSCode is not implemented.
+
+`breakpointLocations` reports one position per executable line known to the target Lua runtime. It does not report separate columns for expressions on the same line.
+
+`next`, `stepIn`, and `stepOut` treat `statement` and `line` as line steps. Use `instruction` to step through Lua bytecode.

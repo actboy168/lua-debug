@@ -19,6 +19,8 @@ return {
     supportsReadMemoryRequest = true,
     supportsWriteMemoryRequest = true,
     supportsDisassembleRequest = true,
+    supportsBreakpointLocationsRequest = true,
+    supportsSteppingGranularity = true,
     supportsInstructionBreakpoints = true,
     supportsClipboardContext = true,
     supportsExceptionFilterOptions = true,

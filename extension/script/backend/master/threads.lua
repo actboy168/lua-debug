@@ -1,6 +1,7 @@
 local mgr = require 'backend.master.mgr'
 local event = require 'backend.master.event'
 local response = require 'backend.master.response'
+local ev = require 'backend.event'
 
 local CMD = {}
 
@@ -10,6 +11,7 @@ end
 
 function CMD.exitWorker(w)
     mgr.exitWorker(w)
+    ev.emit('worker-exit', w)
 end
 
 function CMD.eventStop(w, req)
@@ -19,6 +21,10 @@ end
 
 function CMD.eventBreakpoint(_, req)
     event.breakpoint(req)
+end
+
+function CMD.breakpointLocations(w, req)
+    ev.emit('breakpointLocations', w, req)
 end
 
 function CMD.eventOutput(w, req)

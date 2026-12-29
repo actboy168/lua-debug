@@ -9,6 +9,7 @@ local request = {}
 
 local firstWorker = true
 local closeProcess = false
+local pendingLocations = {}
 local state = 'none'
 local config = {
     initialize = {},
@@ -20,6 +21,7 @@ local config = {
 
 ev.on('close', function()
     state = "none"
+    pendingLocations = {}
     event.terminated()
 end)
 
@@ -156,6 +158,79 @@ end
 local function isValidPath(path)
     local prefix = path:match "^(%a+):"
     return not (prefix and #prefix > 1)
+end
+
+local function finishLocations(query)
+    -- A file can be loaded by several workers. Once every requested line
+    -- has a location we have the full result, even if a worker is still busy.
+    if next(query.waiting) and #query.breakpoints < query.count then
+        return
+    end
+    pendingLocations[query.req.seq] = nil
+    table.sort(query.breakpoints, function(a, b) return a.line < b.line end)
+    response.success(query.req, { breakpoints = query.breakpoints })
+end
+
+ev.on('breakpointLocations', function(w, msg)
+    local query = pendingLocations[msg.seq]
+    if query and query.waiting[w] then
+        query.waiting[w] = nil
+        for _, line in ipairs(msg.lines) do
+            if not query.seen[line] then
+                query.seen[line] = true
+                query.breakpoints[#query.breakpoints + 1] = { line = line - query.offset }
+            end
+        end
+        finishLocations(query)
+    end
+end)
+
+ev.on('worker-exit', function(w)
+    for _, query in pairs(pendingLocations) do
+        query.waiting[w] = nil
+        finishLocations(query)
+    end
+end)
+
+function request.breakpointLocations(req)
+    local args = req.arguments or {}
+    local src = args.source or {}
+    local ref = src.sourceReference or 0
+    if not args.line or (not src.path and ref <= 0) then
+        response.error(req, "Expected source and line")
+        return
+    end
+    local owner = ref > 0 and ref >> 32
+    local client = mgr.getClient()
+    local offset = client.linesStartAt1 == false and 1 or 0
+    local column = client.columnsStartAt1 == false and 0 or 1
+    local first = args.line + offset
+    local last = (args.endLine or args.line) + offset
+    -- Lua has one breakpoint position per executable line, at its start.
+    if args.column and args.column > column then
+        first = first + 1
+    end
+    if args.endColumn and args.endColumn < column then
+        last = last - 1
+    end
+    local query = {
+        req = req, offset = offset, count = last - first + 1,
+        waiting = {}, seen = {}, breakpoints = {},
+    }
+    pendingLocations[req.seq] = query
+    for w in pairs(mgr.workers()) do
+        if first <= last and (not owner or w == owner) then
+            query.waiting[w] = true
+            mgr.workerSend(w, {
+                cmd = 'breakpointLocations',
+                seq = req.seq,
+                source = owner and { sourceReference = ref & 0xFFFFFFFF } or { path = src.path },
+                first = first,
+                last = last,
+            })
+        end
+    end
+    finishLocations(query)
 end
 
 function request.setBreakpoints(req)
@@ -465,14 +540,16 @@ function request.continue(req)
     })
 end
 
-function request.next(req)
+local function step(req)
     local args = req.arguments
     local threadId = args.threadId
     if not checkThreadId(req, threadId) then
         return
     end
     mgr.workerSend(threadId, {
-        cmd = 'stepOver',
+        cmd = 'step',
+        command = req.command,
+        instruction = args.granularity == 'instruction',
     })
     mgr.workerBroadcastExclude(threadId, {
         cmd = 'run'
@@ -483,41 +560,9 @@ function request.next(req)
     response.success(req)
 end
 
-function request.stepOut(req)
-    local args = req.arguments
-    local threadId = args.threadId
-    if not checkThreadId(req, threadId) then
-        return
-    end
-    mgr.workerSend(threadId, {
-        cmd = 'stepOut',
-    })
-    mgr.workerBroadcastExclude(threadId, {
-        cmd = 'run'
-    })
-    event.continued {
-        allThreadsContinued = true,
-    }
-    response.success(req)
-end
-
-function request.stepIn(req)
-    local args = req.arguments
-    local threadId = args.threadId
-    if not checkThreadId(req, threadId) then
-        return
-    end
-    mgr.workerSend(threadId, {
-        cmd = 'stepIn',
-    })
-    mgr.workerBroadcastExclude(threadId, {
-        cmd = 'run'
-    })
-    event.continued {
-        allThreadsContinued = true,
-    }
-    response.success(req)
-end
+request.next = step
+request.stepOut = step
+request.stepIn = step
 
 function request.source(req)
     local args = req.arguments
