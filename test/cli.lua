@@ -58,8 +58,8 @@ local function interactive(version)
     end
     assert(command().reason == "entry")
     -- Hooks are already enabled for another file when we add the local breakpoint.
-    command("break test/cli/module.lua:3")
-    command("break 6")
+    assert(not command("break test/cli/module.lua:3").breakpoints[1].verified)
+    assert(command("break 6").breakpoints[1].verified)
     command("break " .. target .. ":3 if y == 2")
     assert(command("continue").frame.line == 6)
     assert(command("step").frame.line == 2)
@@ -90,6 +90,37 @@ local function interactive(version)
     command("variables " .. ref, false)
     command("quit")
     check(p, 0)
+end
+
+local function kept(version)
+    local r = batch(0, "--lua", version, "--keep", "--idle-timeout", "15000",
+        "--break", "test/cli/module.lua:2", "-c", "eval n", "test/cli/lines.lua")
+    local id = assert(r[1].sessionId)
+    assert(r[1].stopId == 1 and r[1].frame.line == 3 and r[1].code:find("return n + 1", 1, true))
+    assert(r[2].sessionId == id and tonumber(r[2].result) == 40)
+
+    -- Each batch below starts a separate CLI process.
+    local status = batch(0, "--session", id)
+    assert(status[1].command == "status" and status[1].stopId == 1)
+    local info = batch(0, "--session", id, "-c", "breakpoints", "-c", "locations 2 3",
+        "-c", "source 1", "-c", "stack 1", "-c", "locals --names")
+    local bp = info[1].breakpoints[1]
+    assert(bp.id == r[1].hitBreakpointIds[1] and bp.verified and bp.requestedLine == 2 and bp.line == 3)
+    assert(#info[2].breakpoints == 1 and info[2].breakpoints[1].line == 3)
+    assert(info[3].line == 3 and #info[3].lines == 3 and info[3].lines[2].code == r[1].code)
+    assert(#info[4].stackFrames == 1)
+    local n = info[5].variables[1]
+    assert(n.name == "n" and n.type and not n.value and not n.variablesReference)
+
+    local failed = batch(1, "--session", id, "-c", "eval !!!", "-c", "quit")
+    assert(not failed[1].success and failed[1].skippedCommands[1] == "quit")
+    local second = batch(0, "--session", id, "-c", "run", "-c", "wait", "-c", "locals n")
+    assert(second[1].event == "running" and not second[1].stopId)
+    assert(second[2].stopId == 2 and second[2].frame.line == 3)
+    assert(tonumber(second[3].variables[1].value) == 41)
+    local done = batch(0, "--session", id, "-c", "clear test/cli/module.lua:2",
+        "-c", "breakpoints", "-c", "continue")
+    assert(#done[2].breakpoints == 0 and done[3].event == "exited")
 end
 
 local function activeLines(version)
@@ -143,6 +174,7 @@ local function test(version)
     end
     assert(failure[#failure].event == "exited" and failure[#failure].exitCode == 1)
     interactive(version)
+    kept(version)
     activeLines(version)
     if version ~= "lua51" and version ~= "luajit" then
         local co = batch(0, "--lua", version, "--break", "23",
@@ -175,4 +207,68 @@ local timeout = batch(124, "--lua", arg[1], "--timeout", "1000", "--run", target
 assert(not timeout[1].success)
 local _, bytes = batch(0, "--lua", arg[1], "--run", target, "binary")
 assert(bytes.binary)
+local missed = batch(0, "--lua", arg[1], "--break", "3 if x == 0",
+    "-c", "eval x + y", "-c", "locals", target, "demo")
+assert(#missed == 1 and missed[1].event == "exited" and missed[1].exitCode == 0)
+assert(missed[1].skippedCommands[1] == "eval x + y" and missed[1].skippedCommands[2] == "locals")
+local log, output = batch(0, "--lua", arg[1], "-c", "logpoint 6 n={n}",
+    "-c", "break 3", "-c", "continue", "-c", "locals x t", "-c", "continue", target, "demo")
+assert(log[4].frame.line == 3 and output.stdout:find("n=40", 1, true))
+assert(#log[5].variables == 2)
+assert(not batch(2, "--session", "../bad")[1].success)
+assert(not batch(2, "--session", "aaaaaaaaaaaaaaaa", target)[1].success)
+assert(not batch(2, "--idle-timeout", "1000", target)[1].success)
+
+local first = batch(0, "--lua", arg[1], "--keep", "--idle-timeout", "15000",
+    "--break", "3", "-c", "eval t", target, "demo")
+local id = first[1].sessionId
+local ref = first[2].variablesReference
+local frame = batch(0, "--session", id, "-c", "variables " .. ref, "-c", "frame 2")
+assert(#frame[1].variables == 3 and frame[2].frame.line == 6)
+local caller = batch(0, "--session", id, "-c", "status", "-c", "eval n")
+assert(caller[1].frame.line == 6 and tonumber(caller[2].result) == 40)
+assert(not batch(1, "--session", id, "-c", "variables " .. ref)[1].success)
+assert(batch(0, "--session", id, "-c", "quit")[1].success)
+
+local running = batch(0, "--lua", arg[1], "--keep", "--idle-timeout", "5000",
+    "-c", "run", target, "timeout")
+id = running[1].sessionId
+local busy = batch(1, "--session", id, "-c", "status", "-c", "locals")
+assert(busy[1].event == "running" and not busy[2].success)
+do
+    -- Cancelling a shell invocation must not let its wait time out and
+    -- close the session, or execute the remaining quit command.
+    local waiter <close> = spawn("--session", id, "--timeout", "2000", "-c", "status", "-c", "wait", "-c", "quit")
+    local read = waiter.stdout:lines()
+    local reply
+    repeat
+        reply = json.decode(assert(read()))
+    until reply.command
+    assert(reply.command == "status" and reply.event == "running")
+    -- A client cancelled in the accept queue must not leave a pending quit.
+    local queued <close> = spawn("--session", id, "-c", "quit")
+    require("bee.thread").sleep(50)
+    assert(queued:kill(9))
+    queued:wait()
+    assert(waiter:kill(9))
+    waiter:wait()
+end
+local paused = batch(0, "--session", id, "-c", "pause", "-c", "quit")
+assert(paused[1].success and not paused[1].event and paused[2].success)
+
+local background, early = batch(0, "--lua", arg[1], "--keep", "--idle-timeout", "5000",
+    "-c", "run", target, "exit")
+local finished, logs = batch(7, "--session", background[1].sessionId, "-c", "wait")
+assert(finished[1].event == "exited" and finished[1].exitCode == 7)
+assert((early.stdout .. logs.stdout):find("exit\t42", 1, true))
+
+local expiring = batch(0, "--lua", arg[1], "--keep", "--idle-timeout", "100", target, "demo")
+id = expiring[1].sessionId
+local dir = fs.temp_directory_path() / ("luacli_" .. id)
+for _ = 1, 100 do
+    if not fs.exists(dir) then break end
+    require("bee.thread").sleep(20)
+end
+assert(not fs.exists(dir))
+assert(not batch(1, "--session", id)[1].success)
 print("CLI error handling passed")

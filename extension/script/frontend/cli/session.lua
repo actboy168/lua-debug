@@ -31,17 +31,26 @@ local function processMessage(self, msg)
     if msg.type == "response" then
         return msg
     elseif msg.event == "stopped" then
-        self.stopped = msg.body
+        self.pendingStop = msg.body
     elseif msg.event == "output" then
         msg.body.event = "output"
         self.emit(msg.body)
-    elseif msg.event == "breakpoint" and not msg.body.breakpoint.verified then
-        self.emit { event = "breakpoint", breakpoint = msg.body.breakpoint }
+    elseif msg.event == "breakpoint" then
+        local changed = msg.body.breakpoint
+        local bp = self.breakpoints[changed.id]
+        if bp then
+            bp.verified = changed.verified
+            bp.line = changed.line or bp.requestedLine
+            bp.message = changed.message
+        end
+        if not changed.verified then
+            self.emit { event = "breakpoint", breakpoint = bp or changed }
+        end
     end
 end
 
-function session:poll()
-    if time.monotonic() >= self.deadline then
+function session:poll(timeout)
+    if self.deadline and time.monotonic() >= self.deadline then
         self.timedOut = true
         error("Debugger timed out", 0)
     end
@@ -57,7 +66,7 @@ function session:poll()
         self.exitCode = assert(self.process:wait())
         error("Debuggee exited", 0)
     end
-    self.socket.update((stdout or stderr) and 0 or 10)
+    self.socket.update((stdout or stderr) and 0 or timeout or 10)
 end
 
 function session:send(command, arguments)
@@ -83,14 +92,24 @@ function session:request(command, arguments)
     end
 end
 
+function session:resume(command)
+    self:request(command, { threadId = self.threadId })
+    self.stop, self.frame, self.frames = nil, nil, nil
+    self.references = {}
+end
+
 function session:waitForStop()
-    while not self.stopped do
+    while not self.pendingStop do
+        -- Finish DAP requests normally, but abandon a cancelled client's
+        -- wait before its command deadline can tear down a kept session.
+        if self.sessionId and not self.clientConnected then
+            error("Client disconnected", 0)
+        end
         self:poll()
     end
-    local stop = self.stopped
-    self.stopped = nil
+    local stop = self.pendingStop
+    self.pendingStop = nil
     self.threadId = stop.threadId
-    self.reason = stop.reason
     self.references = {}
     self.frames = nil
     -- The worker resets frame and variable references on this exact request.
@@ -100,8 +119,21 @@ function session:waitForStop()
         levels = 1,
     }).stackFrames[1]
     stop.event = "stopped"
-    stop.frame = self.frame
-    return stop
+    self.stopId = self.stopId + 1
+    stop.stopId = self.stopId
+    self.stop = stop
+    return self:status()
+end
+
+function session:status()
+    if not self.stop then
+        return { event = "running" }
+    end
+    local result = { frame = self.frame }
+    for k, v in pairs(self.stop) do
+        result[k] = v
+    end
+    return result
 end
 
 function session:stack()
@@ -196,5 +228,5 @@ function session:close()
 end
 
 return function(emit)
-    return setmetatable({ seq = 0, emit = emit }, session)
+    return setmetatable({ seq = 0, stopId = 0, breakpoints = {}, emit = emit }, session)
 end

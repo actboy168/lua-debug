@@ -1,0 +1,37 @@
+---
+name: lua-debug
+description: Debug local Lua scripts with the lua-debug CLI. Use to reproduce a runtime error, trace an unexpected value, or inspect a live Lua stack across shell calls.
+---
+
+# Debug a Lua script
+
+Use `bin/lua-debug` in a published build or `publish/bin/lua-debug` in a built checkout. On Windows use `lua-debug.exe`. Run `lua-debug cli --help` for the full command list. Match the project's Lua version, working directory and script arguments. Only run trusted scripts and expressions.
+
+## Reproduce the failure
+
+For an incorrect value, stop before its first incorrect use and trace it back to its producer. Adapt the file, line and expression to the target.
+
+```sh
+lua-debug cli --keep --lua lua54 --break "main.lua:7 if total < 0" main.lua
+```
+
+For an uncaught error, replace `--break "…"` with `--run`. At an exception stop, use `exception` and start with the first relevant application frame.
+
+Parse stdout as JSON Lines. Find the response whose `command` is `launch` among the output notifications. If it stopped, save its `sessionId` and inspect `reason`, `frame.source.path`, `frame.line` and `code`. If it exited, check `exitCode`, stderr and `skippedCommands`. A successful exit can mean the breakpoint never fired.
+
+## Inspect the same process
+
+Replace `ID` with the returned identifier. Make one call at a time and choose the next command from the evidence.
+
+```sh
+lua-debug cli --session ID -c "stack 4" -c "locals --names"
+lua-debug cli --session ID -c "source 2" -c "locals total price"
+lua-debug cli --session ID -c "frame 2" -c "locals --names"
+lua-debug cli --session ID -c "frame 1" -c next
+```
+
+- Use `breakpoints` to compare `requestedLine` with the verified `line`. Check executable lines with `locations 1 20`. Clear a breakpoint by its requested line.
+- Expand a table with `variables REF` using a positive `variablesReference`. Get fresh references after switching frames or resuming. Repeated hits on the same line have distinct `stopId` values. Avoid `eval` calls that could change the state under investigation.
+- Use `continue` to wait for a stop or exit. For a long run, send `run` and query `lua-debug cli --session ID` later. After requesting `pause`, confirm the stop with `status` or `wait`. A command timeout closes the session.
+
+Close sessions you started with `lua-debug cli --session ID -c quit` when finished. Report the location and observed values that explain the failure. After a fix, repeat the same input in a fresh process and verify the expected result.

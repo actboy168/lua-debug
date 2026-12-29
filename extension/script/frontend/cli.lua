@@ -3,20 +3,27 @@ local platform = require 'bee.platform'
 local time = require 'bee.time'
 local json = require 'common.json'
 local newSession = require 'frontend.cli.session'
+local readSource = require 'frontend.cli.source'
 
 local usage = [[
 Usage: lua-debug cli [options] SCRIPT [ARG ...]
+       lua-debug cli --session ID [--timeout MS] [-c COMMAND ...]
   --lua VERSION      lua51, lua52, lua53, lua54 (default), lua55, luajit, lua-latest
   --cwd DIR          Working directory of the script
   --break LOCATION   Run to a breakpoint (repeatable, e.g. "file.lua:5 if x > 2")
   --run              Skip the entry stop
   --timeout MS       Max time per command (default 10000)
-  -c COMMAND         Run a command (repeatable), then close the session
+  --keep             Keep the debugger alive between invocations
+  --idle-timeout MS  Close an idle kept session (default 600000)
+  --session ID       Send commands to a kept session (default: status)
+  -c COMMAND         Run a command (repeatable)
 
-With no -c, read one command per line from stdin. Results are JSON Lines.
-Commands: break [FILE:]N [if EXPR], clear [FILE:]N, continue, next, step, out,
-          stack, frame N (1-based), locals, scopes, variables REF [START COUNT], eval EXPR,
-          exception, quit
+For a new script without -c or --keep, read commands from stdin. Results are JSON Lines.
+Commands: status, break [FILE:]N [if EXPR], logpoint [FILE:]N MESSAGE, clear [FILE:]N,
+          breakpoints, locations FIRST [LAST], continue, next, step, out, stack [N],
+          frame N (1-based), source [N], locals [--names | NAME ...], scopes,
+          variables REF [START COUNT], eval EXPR, exception, quit
+Kept sessions also support run, pause, wait.
 ]]
 
 local function emit(value)
@@ -65,6 +72,7 @@ local function parse(argv)
     }
     opts.args = args
     local i = 2
+    local launchOption
     while argv[i] and argv[i]:sub(1, 1) == "-" do
         local option = argv[i]
         i = i + 1
@@ -74,6 +82,9 @@ local function parse(argv)
             end
             i = i + 1
             return argv[i - 1]
+        end
+        if option ~= "--session" and option ~= "--timeout" and option ~= "-c" then
+            launchOption = option
         end
         if option == "--" then
             break
@@ -89,6 +100,16 @@ local function parse(argv)
             args.cwd = absolute(value())
         elseif option == "--timeout" then
             opts.timeout = positive(value(), "timeout")
+        elseif option == "--keep" then
+            opts.keep = true
+        elseif option == "--idle-timeout" then
+            opts.idleTimeout = positive(value(), "idle timeout")
+        elseif option == "--session" then
+            if opts.sessionId then error("Duplicate --session", 0) end
+            opts.sessionId = value()
+            if #opts.sessionId ~= 16 or not opts.sessionId:match("^[a-f0-9]+$") then
+                error("Invalid session ID", 0)
+            end
         elseif option == "--break" then
             opts.breaks[#opts.breaks + 1] = value()
             args.stopOnEntry = false
@@ -99,6 +120,17 @@ local function parse(argv)
         else
             error("Unknown option " .. option, 0)
         end
+    end
+    if opts.sessionId then
+        if launchOption or argv[i] then
+            error("Cannot use --session with " .. (launchOption or "a script"), 0)
+        end
+        opts.args = nil
+        if #opts.commands == 0 then opts.commands[1] = "status" end
+        return opts
+    end
+    if opts.idleTimeout and not opts.keep then
+        error("--idle-timeout requires --keep", 0)
     end
     if not argv[i] then
         error("Expected a Lua script. See lua-debug cli --help", 0)
@@ -115,10 +147,18 @@ local function parse(argv)
     return opts
 end
 
-local function editBreakpoint(s, location, clear)
-    local pos, condition = location:match("^(.-%d)%s+if%s+(.+)$")
-    if pos and not clear then
-        location = pos
+local function editBreakpoint(s, location, command)
+    local condition, logMessage
+    if command == "logpoint" then
+        local pos, message = location:match("^(%d+)%s+(.+)$")
+        if not pos then pos, message = location:match("^(.-:%d+)%s+(.+)$") end
+        location, logMessage = pos, message
+        if not location then error("Expected a location and a log message", 0) end
+    elseif command ~= "clear" then
+        local pos, expr = location:match("^(.-%d)%s+if%s+(.+)$")
+        if pos then
+            location, condition = pos, expr
+        end
     end
     local file, line = location:match("^(.+):(%d+)$")
     local path = file and absolute(file) or s.program
@@ -131,17 +171,32 @@ local function editBreakpoint(s, location, clear)
             break
         end
     end
-    if not clear then
-        list[#list + 1] = { line = line, condition = condition }
+    if command ~= "clear" then
+        list[#list + 1] = { line = line, condition = condition, logMessage = logMessage }
     end
     return path
 end
 
 local function setBreakpoints(s, path)
-    return s:request("setBreakpoints", {
+    local result = s:request("setBreakpoints", {
         source = { path = path },
         breakpoints = s.breaks[path],
     })
+    -- setBreakpoints replaces the entire file and issues new IDs.
+    for id, bp in pairs(s.breakpoints) do
+        if bp.path == path then s.breakpoints[id] = nil end
+    end
+    for i, bp in ipairs(result.breakpoints) do
+        bp.path = path
+        bp.requestedLine = s.breaks[path][i].line
+        s.breakpoints[bp.id] = bp
+    end
+    -- The master acknowledges before the worker verifies the breakpoints.
+    -- A location query on the paused worker collects its changes in order.
+    if s.stop and result.breakpoints[1] then
+        s:request("breakpointLocations", { source = { path = path }, line = result.breakpoints[1].line })
+    end
+    return result
 end
 
 local function launch(s, opts)
@@ -192,14 +247,73 @@ end
 
 local resume = {
     continue = "continue",
+    run = "continue",
     next = "next",
     step = "stepIn",
     out = "stepOut",
 }
 
+local function locals(s, arg)
+    local names = arg == "--names"
+    local filter = {}
+    for key in arg:gmatch("%S+") do filter[key] = true end
+    local body = s:request("scopes", { frameId = s.frame.id })
+    local vars = {}
+    for _, scope in ipairs(body.scopes) do
+        if scope.name == "Parameter" or scope.name == "Local" then
+            local ref = scope.variablesReference
+            for _, var in ipairs(s:request("variables", { variablesReference = ref }).variables) do
+                if names then
+                    vars[#vars + 1] = { name = var.name, type = var.type }
+                elseif arg == "" or filter[var.name] then
+                    vars[#vars + 1] = var
+                end
+            end
+        end
+    end
+    return { variables = vars }
+end
+
 local function execute(s, name, arg)
-    if name == "break" or name == "clear" then
-        return setBreakpoints(s, editBreakpoint(s, arg, name == "clear"))
+    if name == "quit" and arg == "" then return {} end
+    if (name == "run" or name == "pause" or name == "wait") and not s.sessionId then
+        error(name .. " requires a kept session", 0)
+    end
+    if s.pendingStop then s:waitForStop() end
+    if name == "status" and arg == "" then
+        return s:status()
+    elseif name == "pause" and arg == "" then
+        if not s.stop then
+            s:request("pause", { threadId = s.threadId })
+        end
+        return {}
+    elseif name == "wait" and arg == "" then
+        return s.stop and s:status() or s:waitForStop()
+    elseif name == "breakpoints" and arg == "" then
+        local list = {}
+        for _, bp in pairs(s.breakpoints) do list[#list + 1] = bp end
+        table.sort(list, function(a, b) return a.id < b.id end)
+        return { breakpoints = list }
+    elseif not s.stop then
+        error("Script is running. Use wait or pause first", 0)
+    elseif name == "break" or name == "clear" or name == "logpoint" then
+        return setBreakpoints(s, editBreakpoint(s, arg, name))
+    elseif name == "locations" then
+        local first, last = arg:match("^(%d+)%s+(%d+)$")
+        first = positive(first or arg, "first line")
+        last = last and positive(last, "last line") or first
+        if last < first or last - first >= 1000 then error("Expected a range of 1 to 1000 lines", 0) end
+        return s:request("breakpointLocations", { source = s.frame.source, line = first, endLine = last })
+    elseif name == "source" then
+        local radius = arg == "" and 5 or positive(arg, "context lines")
+        if radius > 100 then error("Maximum context is 100 lines", 0) end
+        return readSource(s, radius) or error("Source unavailable for this frame", 0)
+    elseif name == "stack" then
+        local count = arg == "" and 100 or positive(arg, "frame count")
+        local frames = s:stack()
+        return { stackFrames = { table.unpack(frames, 1, math.min(count, #frames)) } }
+    elseif name == "locals" then
+        return locals(s, arg)
     elseif name == "eval" then
         if arg == "" then
             error("Expected an expression", 0)
@@ -222,32 +336,16 @@ local function execute(s, name, arg)
     elseif arg ~= "" then
         error("Unexpected argument for " .. name, 0)
     elseif resume[name] then
-        s:request(resume[name], { threadId = s.threadId })
+        s:resume(resume[name])
+        if name == "run" then return { event = "running" } end
         return s:waitForStop()
-    elseif name == "stack" then
-        return { stackFrames = s:stack() }
-    elseif name == "scopes" or name == "locals" then
-        local body = s:request("scopes", { frameId = s.frame.id })
-        if name == "scopes" then
-            return body
-        end
-        local vars = {}
-        for _, scope in ipairs(body.scopes) do
-            if scope.name == "Parameter" or scope.name == "Local" then
-                local ref = scope.variablesReference
-                for _, var in ipairs(s:request("variables", { variablesReference = ref }).variables) do
-                    vars[#vars + 1] = var
-                end
-            end
-        end
-        return { variables = vars }
+    elseif name == "scopes" then
+        return s:request("scopes", { frameId = s.frame.id })
     elseif name == "exception" then
-        if s.reason ~= "exception" then
+        if s.stop.reason ~= "exception" then
             error("Not stopped on an exception", 0)
         end
         return s:request("exceptionInfo", { threadId = s.threadId })
-    elseif name == "quit" then
-        return {}
     end
     error("Unknown command " .. name, 0)
 end
@@ -279,28 +377,48 @@ local function prepare(s, result)
 end
 
 local function run(s, opts)
-    local batch = #opts.commands > 0
+    local batch = s.sessionId ~= nil or #opts.commands > 0
     local i = 0
     local function respond(name, f, ...)
         s.deadline = time.monotonic() + opts.timeout
-        local ok, result = pcall(f, s, ...)
-        if s.exitCode then
-            emit { command = name, success = s.exitCode == 0, event = "exited", exitCode = s.exitCode }
-            return s.exitCode
+        local ok, result, code, close
+        if not s.exitCode then
+            ok, result = pcall(f, s, ...)
+            if ok and result.frame then
+                local available, src = pcall(readSource, s, 0)
+                if available and src then result.code = src.code end
+            end
         end
-        if not ok then
-            emit { command = name, success = false, message = tostring(result) }
-            if s.timedOut then return 124 end
-            if batch or name == "launch" then return 1 end
-            return
+        if s.exitCode then
+            result = { success = s.exitCode == 0, event = "exited", exitCode = s.exitCode }
+            code, close = s.exitCode, true
+        elseif not ok or s.timedOut then
+            result = { success = false, message = s.timedOut and "Debugger timed out" or tostring(result) }
+            if s.timedOut then
+                code, close = 124, true
+            elseif f == launch then
+                code, close = 1, true
+            elseif batch then
+                code = 1
+            end
+        else
+            result.success = true
+            prepare(s, result)
+            if name == "quit" then code, close = 0, true end
         end
         result.command = name
-        result.success = true
-        prepare(s, result)
-        emit(result)
-        if name == "quit" then return 0 end
+        if not close then
+            result.sessionId = s.sessionId
+            result.stopId = s.stop and s.stopId
+        end
+        if code and i < #opts.commands then
+            result.skippedCommands = { table.unpack(opts.commands, i + 1) }
+        end
+        s.emit(result)
+        return code, close
     end
-    local code = respond("launch", launch, opts)
+    local code, close
+    if opts.args then code, close = respond("launch", launch, opts) end
     while not code do
         local line
         if batch then
@@ -314,14 +432,17 @@ local function run(s, opts)
         end
         local name, arg = line:match("^%s*(%S+)%s*(.-)%s*$")
         if name then
-            code = respond(name, execute, name, arg)
+            code, close = respond(name, execute, name, arg)
         end
     end
-    return code
+    return code, close
 end
 
 return function(argv)
     io.stdout:setvbuf "no"
+    if argv[2] == "--host" then
+        return require("frontend.cli.host").serve(run, argv[3])
+    end
     local ok, opts = pcall(parse, argv)
     if not ok then
         emit { command = "launch", success = false, message = tostring(opts) }
@@ -330,6 +451,12 @@ return function(argv)
     if not opts then
         io.write(usage)
         return 0
+    end
+    if opts.keep or opts.sessionId then
+        local success, code = pcall(require("frontend.cli.host").client, opts, emit)
+        if success then return code end
+        emit { command = opts.keep and "launch" or "session", success = false, message = tostring(code) }
+        return 1
     end
     local s = newSession(emit)
     local success, code = pcall(run, s, opts)

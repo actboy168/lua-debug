@@ -15,8 +15,7 @@ local function copy_directory(from, to)
 end
 
 copy_directory(root / 'extension', outputDir)
+copy_directory(root / 'skills', outputDir / 'skills')
 
 fs.copy_file(root / "LICENSE",   outputDir / "LICENSE",   OVERWRITE)
 fs.copy_file(root / "README.md", outputDir / "README.md", OVERWRITE)
-fs.create_directories(outputDir / "docs")
-fs.copy_file(root / "docs/CLI.md", outputDir / "docs/CLI.md", OVERWRITE)

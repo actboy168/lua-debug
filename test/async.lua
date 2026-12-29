@@ -122,9 +122,16 @@ local function unix()
     for _ = 1, 5 do
         wait(10)
     end
-    local server = open("listen:" .. addr)
+    local server = open("listen:" .. addr, { sequential = true })
     exchange(server, client)
+    -- A new CLI invocation can connect before the old client closes.
+    local nextClient = open("connect:" .. addr)
+    nextClient.sendmsg { seq = 102 }
+    client.sendmsg { seq = 101 }
+    assert(await(server.recvmsg).seq == 101)
     client.closeall()
+    assert(await(server.recvmsg).seq == 102)
+    nextClient.closeall()
     server.closeall()
     fs.remove(fs.temp_directory_path() / name)
 end

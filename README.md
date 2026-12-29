@@ -59,10 +59,14 @@ After building, run the debugger directly from the repository root.
 publish/bin/lua-debug cli --break 3 -c locals -c "eval x + y" -c continue test/cli/target.lua demo
 ```
 
-On Windows, use `publish\bin\lua-debug.exe`. For an interactive session, omit
-`-c` and send one command per line on stdin. The CLI writes JSON Lines to
-stdout, including the script's output and exit code. Run `lua-debug cli --help`
-or see the [CLI guide](docs/CLI.md) for the command and response formats.
+On Windows, use `publish\bin\lua-debug.exe`. To debug across shell commands,
+launch with `--keep`, then pass the returned `sessionId` to
+`lua-debug cli --session ID -c locals`. End the session with `-c quit`.
+For a single interactive process, omit `--keep` and `-c` and send one command
+per line on stdin. The CLI writes JSON Lines to stdout, including the
+script's output and exit code. Run `lua-debug cli --help` for the command
+list or see the [lua-debug skill](skills/lua-debug/SKILL.md) for a debugging
+workflow across shell calls.
 
 ## Install to VSCode
 

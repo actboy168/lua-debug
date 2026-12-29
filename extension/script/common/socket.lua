@@ -35,10 +35,11 @@ local function close(fd)
     fd:close()
 end
 
-return function(param)
+return function(param, options)
     local mode, protocol, endpoint, path = parseAddress(param)
     assert(endpoint, "Invalid address.")
-    local listener, pending, session
+    local sequential = options and options.sequential
+    local listener, pending, session, accept
     local reader, writer
     local input = ""
     local output = {}
@@ -52,6 +53,11 @@ return function(param)
         input = ""
         stat = { debug = stat.debug }
         closefunc()
+        -- For short-lived CLI clients a new connection can arrive before
+        -- the previous close is delivered. Leave it in the listen backlog.
+        if sequential and listener then
+            assert(loop:submit_accept(listener, accept))
+        end
     end
 
     local function connected(fd)
@@ -94,8 +100,8 @@ return function(param)
         end
     end
 
-    local function accept(_, status, fd)
-        if listener then
+    accept = function(_, status, fd)
+        if listener and (not sequential or status ~= async.SUCCESS) then
             assert(loop:submit_accept(listener, accept))
         end
         if status == async.SUCCESS then
