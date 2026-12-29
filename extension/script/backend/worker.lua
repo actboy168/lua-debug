@@ -15,6 +15,7 @@ local fs = require 'backend.worker.filesystem'
 local log = require 'common.log'
 local channel = require "bee.channel"
 local disassemble = require 'backend.worker.disassemble'
+local stepping = require 'backend.worker.step'
 local initialized = false
 local suspend = false
 local info = {}
@@ -539,17 +540,39 @@ function CMD.loadedSources()
     source.all_loaded()
 end
 
+local stepTargets
+
+function CMD.stepInTargets(pkg)
+    local targets = {}
+    if state == 'stopped' and pkg.frameId == 0 and skipFrame == 0 and baseL then
+        if not stepTargets then
+            local host = hookmgr.gethost()
+            hookmgr.sethost(baseL)
+            stepTargets = stepping.targets(pkg.threadId)
+            hookmgr.sethost(host)
+        end
+        targets = stepTargets.list
+    end
+    sendToMaster 'stepInTargets' {
+        command = pkg.command,
+        seq = pkg.seq,
+        body = { targets = targets },
+    }
+end
+
 function CMD.stop(pkg)
     if noDebug then
         return
     end
     state = 'stopped'
+    stepTargets = nil
     stopReason = pkg.reason -- entry or pause
     hookmgr.step_in()
 end
 
 function CMD.run()
     state = 'running'
+    stepTargets = nil
     hookmgr.step_cancel()
 end
 
@@ -561,17 +584,35 @@ local stepHooks = {
 local stepFrom = {}
 
 function CMD.step(pkg)
-    if noDebug then
+    local action = stepHooks[pkg.command]
+    if pkg.targetId ~= nil then
+        local pc = stepTargets and stepTargets.pcs[pkg.targetId]
+        if not pc or state ~= 'stopped' or pkg.command ~= 'stepIn' then
+            sendToMaster 'step' { command = pkg.command, seq = pkg.seq, message = 'Invalid step-in target' }
+            return
+        end
+        hookmgr.sethost(baseL)
+        stepTargets.pc = pc
+        stepTargets.instruction = pkg.instruction
+        if pc ~= stepTargets.previous then action = hookmgr.step_over end
+    elseif noDebug then
         return
+    else
+        stepTargets = nil
     end
-    if pkg.instruction then
+    local instruction = pkg.instruction or stepTargets ~= nil
+    if instruction then
         rdebug.getinfo(0, "Sl", stepFrom)
     end
     state = 'stepping'
-    stepHooks[pkg.command](pkg.instruction)
+    action(instruction)
+    if stepTargets then
+        sendToMaster 'step' { command = pkg.command, seq = pkg.seq }
+    end
 end
 
 function CMD.restartFrame()
+    stepTargets = nil
     variables.clean()
     sendToMaster 'eventStop' {
         reason = 'restart',
@@ -730,6 +771,7 @@ function CMD.disassemble(pkg)
 end
 
 local function runLoop(reason, level)
+    stepTargets = nil
     baseL = hookmgr.gethost()
     sendToMaster 'eventStop' (reason)
     pendingEvents = false
@@ -858,6 +900,9 @@ function event.instbp(step, proto)
                     reason = 'instruction breakpoint',
                     hitBreakpointIds = { bp.id }
                 }
+                return
+            end
+            if step and stepTargets and stepping.advance(stepTargets, proto, curpc) then
                 return
             end
         end
@@ -1076,6 +1121,7 @@ ev.on('initializing', function(config)
 end)
 
 ev.on('terminated', function()
+    stepTargets = nil
     hookmgr.step_cancel()
     if outputCapture["print"] then
         stdio.open_print(false)

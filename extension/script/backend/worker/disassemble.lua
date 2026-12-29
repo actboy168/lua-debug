@@ -65,5 +65,6 @@ local function disassemble_function(func, version)
 end
 
 return {
+    get_module = get_module,
     disassemble_function = disassemble_function,
 }

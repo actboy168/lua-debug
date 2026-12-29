@@ -124,6 +124,18 @@ function CMD.scopes(w, req)
     response.success(req, req.body)
 end
 
+function CMD.stepInTargets(_, req)
+    response.success(req, req.body)
+end
+
+function CMD.step(w, req)
+    if req.message then
+        response.error(req, req.message)
+        return
+    end
+    ev.emit('step', w, req)
+end
+
 function CMD.variables(w, req)
     if not req.success then
         response.error(req, req.message)

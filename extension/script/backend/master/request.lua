@@ -386,7 +386,7 @@ function request.stackTrace(req)
     })
 end
 
-function request.scopes(req)
+local function frameRequest(req)
     local args = req.arguments
     if type(args.frameId) ~= 'number' then
         response.error(req, "No frameId")
@@ -400,12 +400,16 @@ function request.scopes(req)
     end
 
     mgr.workerSend(threadId, {
-        cmd = 'scopes',
+        cmd = req.command,
         command = req.command,
         seq = req.seq,
+        threadId = threadId,
         frameId = frameId,
     })
 end
+
+request.scopes = frameRequest
+request.stepInTargets = frameRequest
 
 function request.variables(req)
     local args = req.arguments
@@ -550,6 +554,18 @@ function request.continue(req)
     })
 end
 
+local function stepStarted(threadId, req)
+    mgr.workerBroadcastExclude(threadId, {
+        cmd = 'run'
+    })
+    event.continued {
+        allThreadsContinued = true,
+    }
+    response.success(req)
+end
+
+ev.on('step', stepStarted)
+
 local function step(req)
     local args = req.arguments
     local threadId = args.threadId
@@ -559,15 +575,14 @@ local function step(req)
     mgr.workerSend(threadId, {
         cmd = 'step',
         command = req.command,
+        seq = req.seq,
+        targetId = args.targetId,
         instruction = args.granularity == 'instruction',
     })
-    mgr.workerBroadcastExclude(threadId, {
-        cmd = 'run'
-    })
-    event.continued {
-        allThreadsContinued = true,
-    }
-    response.success(req)
+    -- A selected target must still belong to this stop before other threads run.
+    if args.targetId == nil then
+        stepStarted(threadId, req)
+    end
 end
 
 request.next = step

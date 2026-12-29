@@ -10,7 +10,7 @@
 | supportsSetVariable                   |    🟩    |
 | supportsRestartFrame                  |    🟩    |
 | supportsGotoTargetsRequest            |    🟨    |
-| supportsStepInTargetsRequest          |    🟨    |
+| supportsStepInTargetsRequest          |    🟩    |
 | supportsCompletionsRequest            |    🟨    |
 | completionTriggerCharacters           |    🟨    |
 | supportsModulesRequest                |    🟥    |
@@ -63,3 +63,5 @@
 `breakpointLocations` reports one position per executable line known to the target Lua runtime. It does not report separate columns for expressions on the same line.
 
 `next`, `stepIn`, and `stepOut` treat `statement` and `line` as line steps. Use `instruction` to step through Lua bytecode.
+
+`disassemble`, `setInstructionBreakpoints`, and `stepInTargets` require Lua 5.3 or later.

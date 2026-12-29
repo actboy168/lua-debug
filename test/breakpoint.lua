@@ -57,7 +57,7 @@ local function launch(s, version, file, start, memoryEvents, args)
         args.supportsMemoryReferences = true
         args.supportsMemoryEvent = memoryEvents
         local caps = request(self, command, args)
-        assert(caps.supportsBreakpointLocationsRequest and caps.supportsSteppingGranularity)
+        assert(caps.supportsBreakpointLocationsRequest and caps.supportsSteppingGranularity and caps.supportsStepInTargetsRequest)
         return caps
     end
     s:start {
@@ -146,6 +146,60 @@ local function checkCoroutine(s, version)
     error("Missing caller local n")
 end
 
+local function checkStepTargets(s, version)
+    launch(s, version, "calls.lua", 15)
+    local function targets(frame)
+        return s:request("stepInTargets", { frameId = (frame or s.frame).id }).targets
+    end
+    local function step(target, line)
+        s:request(target and "stepIn" or "stepOut", { threadId = s.threadId, targetId = target and target.id })
+        local stop = s:waitForStop()
+        assert(stop.reason == "step" and stop.frame.line == line, ("expected %d, got %d"):format(line, stop.frame.line))
+    end
+    local calls = targets()
+    if version == "lua51" or version == "lua52" or version == "luajit" then
+        return assert(#calls == 0)
+    end
+    assert(#calls == 3 and calls[1].label == "a" and calls[2].label == "b" and calls[3].label == "add")
+    assert(calls[2].line == 15 and targets()[2].id == calls[2].id)
+    step(calls[2], 7)
+    local frames = s:request("stackTrace", { threadId = s.threadId, levels = 2 }).stackFrames
+    assert(#targets() == 0 and #targets(frames[2]) == 0)
+    assert(not pcall(s.request, s, "stepIn", { threadId = s.threadId, targetId = calls[2].id }))
+    step(nil, 16)
+
+    local repeated = targets()
+    assert(#repeated == 2 and repeated[1].id ~= repeated[2].id and repeated[1].label ~= repeated[2].label)
+    step(repeated[2], 3)
+    local n = s:request("evaluate", { frameId = s.frame.id, context = "watch", expression = "n" })
+    assert(tonumber(n.result) == 2)
+    step(nil, 17)
+    step(targets()[1], 18) -- short circuit skips b
+    step(targets()[1], 19) -- stepping into math.abs must not enter b
+    step(targets()[1], 13)
+    local tail = targets()
+    assert(#tail == 3 and tail[3].label == "add")
+    step(tail[3], 10)
+end
+
+local function checkStepBreakpoint(s, version)
+    if version == "lua51" or version == "lua52" or version == "luajit" then return end
+    launch(s, version, "calls.lua", 15)
+    local function targets()
+        return s:request("stepInTargets", { frameId = s.frame.id }).targets
+    end
+    local add = targets()[3]
+    s:request("setBreakpoints", { source = s.frame.source, breakpoints = { { line = 3 } } })
+    s:request("stepIn", { threadId = s.threadId, targetId = add.id })
+    local stop = s:waitForStop()
+    assert(stop.reason == "breakpoint" and stop.frame.line == 3)
+    s:request("stepOut", { threadId = s.threadId, granularity = "instruction" })
+    assert(s:waitForStop().frame.line == 15)
+    local remaining = targets()
+    assert(#remaining == 2 and remaining[1].label == "b" and remaining[2].label == "add")
+    assert(remaining[2].id ~= add.id)
+end
+
 local function test(s, version, output, start)
     local memoryEvents = start == 21
     launch(s, version, "lines.lua", start, memoryEvents)
@@ -215,7 +269,7 @@ local function test(s, version, output, start)
 end
 
 for _, version in ipairs { ... } do
-    for _, check in ipairs { checkFields, checkCoroutine } do
+    for _, check in ipairs { checkFields, checkCoroutine, checkStepTargets, checkStepBreakpoint } do
         local s = newSession(function() end)
         local ok, err = xpcall(check, debug.traceback, s, version)
         s:close()
