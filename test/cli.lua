@@ -252,6 +252,14 @@ local function conditions(version)
     assert(not errors[1].breakpoint.verified and errors[1].breakpoint.message:find("Condition Error", 1, true))
     assert(errors[2].breakpoint.verified and errors[2].breakpoint.message:find("Non-string error", 1, true))
     assert(errors[3].event == "exited")
+
+    -- A paused edit reports errors immediately, even if the target never resumes.
+    local edited = call(0, "launch", "--lua", version, "-c", "break 3 if x ==", "-c", "breakpoints", target)
+    local diagnostic = edited[2].breakpoint
+    local bad = edited[3].breakpoints[1]
+    assert(not bad.verified and bad.message:find("Condition Error", 1, true))
+    assert(diagnostic.id == bad.id and diagnostic.path == bad.path and diagnostic.requestedLine == 3)
+    assert(#edited == 4 and edited[4].breakpoints[1].message == bad.message)
 end
 
 local function inspect(version)

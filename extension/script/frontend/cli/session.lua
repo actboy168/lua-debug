@@ -28,7 +28,7 @@ local function readOutput(self, category)
 end
 
 local function processMessage(self, msg)
-    if msg.type == "response" then
+    if msg.type == "response" or msg.event == "luaBreakpointsApplied" then
         return msg
     elseif msg.event == "stopped" then
         self.pendingStop = msg.body
@@ -116,6 +116,31 @@ function session:request(command, arguments)
     end
 end
 
+function session:setBreakpoints(path)
+    local result = self:request("setBreakpoints", {
+        source = { path = path },
+        breakpoints = self.breaks[path],
+        threadId = self.stop and self.threadId,
+    })
+    -- setBreakpoints replaces the entire file and issues new IDs.
+    for id, bp in pairs(self.breakpoints) do
+        if bp.path == path then self.breakpoints[id] = nil end
+    end
+    for i, bp in ipairs(result.breakpoints) do
+        bp.path = path
+        bp.requestedLine = self.breaks[path][i].line
+        self.breakpoints[bp.id] = bp
+    end
+    -- A file may still be unloaded when the paused worker finishes this request.
+    if result.pendingThreadId then
+        repeat
+            local msg = self:poll()
+        until msg and msg.event == "luaBreakpointsApplied"
+            and msg.body.request_seq == self.seq and msg.body.threadId == result.pendingThreadId
+    end
+    return { breakpoints = result.breakpoints }
+end
+
 function session:resume(command)
     self:request(command, { threadId = self.threadId })
     self.stop, self.frame, self.frames = nil, nil, nil
@@ -136,10 +161,8 @@ function session:waitForStop()
     self.threadId = stop.threadId
     self.references = {}
     self.frames = nil
-    -- The worker resets frame and variable references on this exact request.
     self.frame = self:request("stackTrace", {
         threadId = self.threadId,
-        startFrame = 0,
         levels = 1,
     }).stackFrames[1]
     stop.event = "stopped"

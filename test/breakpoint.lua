@@ -24,6 +24,8 @@ local function checkMemory(s, enabled)
             memory = var.memoryReference
         end
     end
+    -- Fetching the top frame again must preserve both kinds of reference.
+    s:request("stackTrace", { threadId = s.threadId, startFrame = 0, levels = 1 })
     s:request("readMemory", { memoryReference = assert(memory), offset = 1, count = 3 })
     s:send("setVariable", { variablesReference = ref, name = "code", value = "'updated'" })
     local seen = false
@@ -42,7 +44,7 @@ end
 
 local cwd = fs.current_path():string()
 
-local function launch(s, version, file, start, memoryEvents)
+local function launch(s, version, file, start, memoryEvents, args)
     local program = cwd .. "/test/cli/" .. file
     s.deadline = time.monotonic() + 10000
     local request = s.request
@@ -62,7 +64,7 @@ local function launch(s, version, file, start, memoryEvents)
         request = "launch", type = "lua", console = "internalConsole",
         program = program, cwd = cwd, workspaceFolder = cwd,
         luaVersion = version, sourceCoding = "utf8",
-        stopOnEntry = false, outputCapture = {}, arg = {},
+        stopOnEntry = false, outputCapture = {}, arg = args or {},
     }
     s:request("setBreakpoints", {
         source = { path = program },
@@ -80,6 +82,7 @@ local function checkFields(s, version)
     end
     local t = evaluate("scores")
     local ref = t.variablesReference
+    s:request("stackTrace", { threadId = s.threadId, startFrame = 0, levels = 1 })
     local function page(start, count)
         return s:request("variables", {
             variablesReference = ref, filter = "named", start = start, count = count,
@@ -107,6 +110,40 @@ local function checkFields(s, version)
     -- A setter from the first page must still refer to the same table slot.
     s:request("setVariable", { variablesReference = ref, name = key, value = "9000" })
     assert(tonumber(evaluate("scores." .. key).result) == 9000)
+
+    -- Bypass waitForStop's one-frame request on the next stop.
+    s:request("next", { threadId = s.threadId })
+    while not s.pendingStop do s:poll() end
+    local stack = s:request("stackTrace", { threadId = s.threadId, levels = 100 })
+    assert(stack.stackFrames[1].line == 12)
+    local ok, err = pcall(page)
+    assert(not ok and err == "Error variablesReference", err)
+end
+
+local function checkCoroutine(s, version)
+    if version == "lua51" or version == "luajit" then return end
+    launch(s, version, "target.lua", 23, false, { "coroutine" })
+    local function stack(start, levels)
+        return s:request("stackTrace", {
+            threadId = s.threadId, startFrame = start, levels = levels,
+        }).stackFrames
+    end
+    local caller = stack(2, 1)[1]
+    local frames = stack(0, 100)
+    assert(frames[1].line == 23 and frames[3].line == 25)
+    assert(caller.id == frames[3].id)
+    local scopes = s:request("scopes", { frameId = caller.id }).scopes
+    for i, frame in ipairs(frames) do
+        assert(stack(i - 1, 1)[1].id == frame.id)
+    end
+    assert(stack(0, 100)[1].id == frames[1].id)
+    -- Querying the stack must not switch the caller's locals back to the coroutine.
+    assert(scopes[2].name == "Local")
+    local locals = s:request("variables", { variablesReference = scopes[2].variablesReference }).variables
+    for _, v in ipairs(locals) do
+        if v.name == "n" then return assert(tonumber(v.value) == 40) end
+    end
+    error("Missing caller local n")
 end
 
 local function test(s, version, output, start)
@@ -178,10 +215,12 @@ local function test(s, version, output, start)
 end
 
 for _, version in ipairs { ... } do
-    local fields = newSession(function() end)
-    local ok, err = xpcall(checkFields, debug.traceback, fields, version)
-    fields:close()
-    assert(ok, err)
+    for _, check in ipairs { checkFields, checkCoroutine } do
+        local s = newSession(function() end)
+        local ok, err = xpcall(check, debug.traceback, s, version)
+        s:close()
+        assert(ok, err)
+    end
     for _, start in ipairs { 21, 18 } do
         local output, errors = {}, {}
         local s = newSession(function(msg)

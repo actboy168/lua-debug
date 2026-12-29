@@ -23,6 +23,16 @@ function CMD.eventBreakpoint(_, req)
     event.breakpoint(req)
 end
 
+function CMD.breakpointsApplied(w, req)
+    req.threadId = w
+    mgr.clientSend {
+        type = 'event',
+        seq = mgr.newSeq(),
+        event = 'luaBreakpointsApplied',
+        body = req,
+    }
+end
+
 function CMD.breakpointLocations(w, req)
     ev.emit('breakpointLocations', w, req)
 end

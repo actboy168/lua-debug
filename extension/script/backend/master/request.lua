@@ -82,11 +82,12 @@ local function tryStop(w)
     end
 end
 
-local function initializeWorkerBreakpoints(w, source, breakpoints)
+local function initializeWorkerBreakpoints(w, source, breakpoints, seq)
     mgr.workerSend(w, {
         cmd = 'setBreakpoints',
         source = source,
         breakpoints = breakpoints,
+        seq = seq,
     })
 end
 
@@ -236,6 +237,11 @@ end
 function request.setBreakpoints(req)
     local args = req.arguments
     local invalidPath = args.source.path and not isValidPath(args.source.path)
+    -- A paused client can ask for confirmation from its current worker.
+    local threadId = args.threadId
+    if state ~= "initialized" or invalidPath or args.source.sourceReference or not mgr.hasThread(threadId) then
+        threadId = nil
+    end
     for _, bp in ipairs(args.breakpoints) do
         bp.column = nil
         bp.endColumn = nil
@@ -246,7 +252,8 @@ function request.setBreakpoints(req)
             or "Wait verify. (The source file is not loaded.)"
     end
     response.success(req, {
-        breakpoints = args.breakpoints
+        breakpoints = args.breakpoints,
+        pendingThreadId = threadId,
     })
     if invalidPath then
         return
@@ -270,7 +277,7 @@ function request.setBreakpoints(req)
         }
         if state == "initialized" then
             for w in pairs(mgr.workers()) do
-                initializeWorkerBreakpoints(w, args.source, args.breakpoints)
+                initializeWorkerBreakpoints(w, args.source, args.breakpoints, w == threadId and req.seq or nil)
             end
         end
     end

@@ -217,28 +217,6 @@ local function editBreakpoint(s, location, command)
     return path
 end
 
-local function setBreakpoints(s, path)
-    local result = s:request("setBreakpoints", {
-        source = { path = path },
-        breakpoints = s.breaks[path],
-    })
-    -- setBreakpoints replaces the entire file and issues new IDs.
-    for id, bp in pairs(s.breakpoints) do
-        if bp.path == path then s.breakpoints[id] = nil end
-    end
-    for i, bp in ipairs(result.breakpoints) do
-        bp.path = path
-        bp.requestedLine = s.breaks[path][i].line
-        s.breakpoints[bp.id] = bp
-    end
-    -- The master acknowledges before the worker verifies the breakpoints.
-    -- A location query on the paused worker collects its changes in order.
-    if s.stop and result.breakpoints[1] then
-        s:request("breakpointLocations", { source = { path = path }, line = result.breakpoints[1].line })
-    end
-    return result
-end
-
 local function start(s, opts)
     s.breaks = {}
     s.program = opts.args.program
@@ -248,7 +226,7 @@ local function start(s, opts)
     end
     s:start(opts.args)
     for path in pairs(s.breaks) do
-        setBreakpoints(s, path)
+        s:setBreakpoints(path)
     end
     s:request("configurationDone", {})
     s.configured = true
@@ -359,7 +337,7 @@ local function execute(s, name, arg)
     elseif not s.stop then
         error("Script is running. Use wait or pause first", 0)
     elseif name == "break" or name == "clear" or name == "logpoint" then
-        return setBreakpoints(s, editBreakpoint(s, arg, name))
+        return s:setBreakpoints(editBreakpoint(s, arg, name))
     elseif name == "locations" then
         local first, last = arg:match("^(%d+)%s+(%d+)$")
         first = positive(first or arg, "first line")

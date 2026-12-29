@@ -28,7 +28,6 @@ local outputCapture = {}
 local noDebug = false
 local autoUpdate = true
 local coroutineTree = {}
-local stackFrame = {}
 local skipFrame = 0
 local baseL
 local CMD = {}
@@ -114,11 +113,6 @@ end)
 --        output = table.concat(t, '\t')..'\n',
 --    })
 --end
-
-local function cleanFrame()
-    variables.clean()
-    stackFrame = {}
-end
 
 function CMD.initializing(pkg)
     luaver.init()
@@ -268,28 +262,24 @@ local function nextTotalFrames(finish, n)
 end
 
 function CMD.stackTrace(pkg)
-    local start = pkg.startFrame and pkg.startFrame or 0
+    local start = pkg.startFrame or 0
     local levels = (pkg.levels and pkg.levels ~= 0) and pkg.levels or 200
+    local endFrame = start + levels
     local res = {}
-
-    --
-    -- 在VSCode的实现中这是一帧的第一个请求，所以在这里清理上一帧的数据。
-    -- 很特殊，但目前也只能这样。
-    --
-    if start == 0 and levels == 1 then
-        cleanFrame()
-    end
-
+    local host = hookmgr.gethost()
     start = start + skipFrame
     local L = baseL
     local coroutineId = 0
     local finish
     repeat
         hookmgr.sethost(L)
-        local curL = L
-        L = coroutineFrom(curL)
-        if stackFrame[curL] == nil then
-            local n;
+        L = coroutineFrom(L)
+        -- Only count frames when a page may start in a parent coroutine.
+        local depth = L and start > 0 and hookmgr.stacklevel()
+        if depth and start >= depth then
+            start = start - depth
+        else
+            local n
             finish, n = stackTrace(res, coroutineId, start, levels)
             if not finish then
                 break
@@ -298,15 +288,12 @@ function CMD.stackTrace(pkg)
                 skipCFunction(res)
                 break
             end
-            stackFrame[curL] = start + n
             start = 0
             levels = levels - n
-        elseif start > stackFrame[curL] then
-            start = start - stackFrame[curL]
         end
         coroutineId = coroutineId + 1
     until (not L or levels <= 0)
-    hookmgr.sethost(baseL)
+    hookmgr.sethost(host)
 
     -- TODO 当frames很多时，跳过中间的部分
     sendToMaster 'stackTrace' {
@@ -315,7 +302,7 @@ function CMD.stackTrace(pkg)
         success = true,
         body = {
             stackFrames = res,
-            totalFrames = nextTotalFrames(finish, start + levels),
+            totalFrames = nextTotalFrames(finish, endFrame),
         }
     }
 end
@@ -511,10 +498,12 @@ function CMD.breakpointLocations(pkg)
 end
 
 function CMD.setBreakpoints(pkg)
-    if noDebug or not source.valid(pkg.source) then
-        return
+    if not noDebug and source.valid(pkg.source) then
+        breakpoint.set_bp(pkg.source, pkg.breakpoints)
     end
-    breakpoint.set_bp(pkg.source, pkg.breakpoints)
+    if pkg.seq then
+        sendToMaster 'breakpointsApplied' { request_seq = pkg.seq }
+    end
 end
 
 function CMD.setFunctionBreakpoints(pkg)
@@ -583,7 +572,7 @@ function CMD.step(pkg)
 end
 
 function CMD.restartFrame()
-    cleanFrame()
+    variables.clean()
     sendToMaster 'eventStop' {
         reason = 'restart',
     }
@@ -748,6 +737,10 @@ local function runLoop(reason, level)
     workerThreadUpdate()
     while state == 'stopped' do
         waitForCommand()
+    end
+    -- References belong to this stop. Disconnect already cleans them on termination.
+    if initialized then
+        variables.clean()
     end
 end
 
