@@ -34,7 +34,7 @@ jobs:
     - run: luamake lua compile/download_deps.lua
     - run: luamake -mode release -platform ${{ matrix.platform }}
     - run: npm install -g @vscode/vsce ovsx
-    - run: npx vsce publish --target ${{ matrix.platform }} -p ${{ secrets.VSCE_KEY }}
+    - run: npx vsce publish --target ${{ matrix.platform }} --oidc
       working-directory: publish
       continue-on-error: true
     - run: npx ovsx publish --target ${{ matrix.platform }} -p ${{ secrets.OVSX_KEY }}
