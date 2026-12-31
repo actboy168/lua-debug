@@ -27,7 +27,9 @@ Use `attach` when the target already listens for a debugger, for example via `do
 lua-debug attach --break "main.lua:17" 127.0.0.1:4278
 ```
 
-Use a trusted `IP:PORT`, `[IPv6]:PORT` or `@PATH`. Omit the script and `--lua`. Resolve relative breakpoint paths from `--cwd` (default current directory). Omit `--break` to stop at the next available Lua line. Save the `sessionId` from the `attach` response.
+Use a trusted `IP:PORT`, `[IPv6]:PORT` or `@PATH`. Omit the script and `--lua`. Resolve relative breakpoint paths from `--cwd` (default current directory).
+
+By default, `attach` stops at the next available Lua line. Use `attach --run ADDRESS` to get a `sessionId` without pausing. You can then use `break ID FILE:N` and `wait ID`.
 
 `quit` detaches and lets Lua continue. The target keeps its own standard streams. A `terminated` event ends the debug session without a process exit code.
 

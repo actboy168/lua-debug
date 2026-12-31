@@ -47,7 +47,7 @@ local startOptions = [[
   -c COMMAND         Run commands in order and exit (repeatable)
   --keep             Keep the session open after -c commands
 
-By default a stop returns a sessionId. Pass it to 'lua-debug status ID'.
+Pass the returned sessionId to 'lua-debug status ID'.
 ]]
 
 local help = {}
@@ -71,7 +71,8 @@ for _, entry in ipairs(commands) do
 ]]
             else
                 usage = usage .. [[
-Use --break FILE:N before the first stop. Quit detaches and resumes Lua.
+Use --run to attach without waiting for a stop, or --break FILE:N to wait
+for a breakpoint. Quit detaches and resumes Lua.
 
   --cwd DIR          Local project root for relative breakpoints
 ]]

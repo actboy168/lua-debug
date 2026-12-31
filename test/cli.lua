@@ -150,7 +150,7 @@ local function kept(version)
     assert(#done[2].breakpoints == 0 and done[3].event == "exited")
 end
 
-local function attach(version, keep)
+local function attach(version, mode)
     local address
     do
         local fd <close> = assert(require("bee.socket").create "tcp")
@@ -163,12 +163,26 @@ local function attach(version, keep)
     local cmd = assert(factory.create_luaexe_in_terminal(nil, { luaVersion = version }, root, address))
     local init = ('dofile("publish/script/debugger.lua"):start{address=%q, luaVersion=%q}:event("wait")')
         :format(address, version)
+    if mode == "run" then
+        -- Hold the target until the CLI has returned a session and requested a pause.
+        init = 'local dbg = ' .. init .. '; io.read(); dbg:event("update")'
+    end
     local child <close> = assert(sp.spawn {
-        cmd.args[1], "-e", init, target, "attached",
-        console = "disable", stdin = false, stdout = true, stderr = true,
+        cmd.args[1], "-e", "io.stdout:setvbuf('no') " .. init, target, "attached",
+        console = "disable", stdin = mode == "run", stdout = true, stderr = true,
     })
     local ok, err = xpcall(function()
-        if keep then
+        if mode == "run" then
+            local first = call(0, "attach", "--run", address, "--idle-timeout", "10000")
+            local id = assert(first[1].sessionId)
+            assert(first[1].event == "running" and not first[1].stopId)
+            local busy = call(0, "batch", id, "status", "break " .. target .. ":3", "pause")
+            assert(busy[1].event == "running" and busy[2].breakpoints[1].requestedLine == 3)
+            child.stdin:close()
+            local last = call(0, "batch", id, "wait", "continue", "quit")
+            assert(last[1].reason == "pause" and last[1].stopId == 1)
+            assert(last[2].reason == "breakpoint" and last[2].frame.line == 3 and last[3].success)
+        elseif mode == "break" then
             local first = call(0, "attach", address, "--keep", "--idle-timeout", "10000",
                 "--cwd", "test", "--break", "cli/target.lua:3", "-c", "eval x + y")
             assert(first[1].command == "attach" and first[1].frame.line == 3)
@@ -358,8 +372,9 @@ local function test(version)
     assert(failure[#failure].event == "exited" and failure[#failure].exitCode == 1)
     interactive(version)
     kept(version)
-    attach(version, true)
-    attach(version, false)
+    attach(version, "run")
+    attach(version, "break")
+    attach(version, "entry")
     activeLines(version)
     conditions(version)
     inspect(version)

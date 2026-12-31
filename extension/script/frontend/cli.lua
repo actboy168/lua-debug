@@ -171,6 +171,7 @@ local function parse(argv, opts)
         end
         if not address or argv[i] then error("Expected attach [options] ADDRESS", 0) end
         args.address = attachAddress(address)
+        opts.attachRunning = opts.keep and not args.stopOnEntry and #opts.breaks == 0
         return
     end
     if not argv[i] then error("Expected a Lua script. See lua-debug help launch", 0) end
@@ -230,6 +231,9 @@ local function start(s, opts)
     end
     s:request("configurationDone", {})
     s.configured = true
+    if opts.attachRunning and s.dapActive and not s.pendingStop then
+        return s:status()
+    end
     return s:waitForStop()
 end
 
@@ -323,8 +327,14 @@ local function execute(s, name, arg)
     if name == "status" and arg == "" then
         return s:status()
     elseif name == "pause" and arg == "" then
-        if not s.stop then
-            s:request("pause", { threadId = s.threadId })
+        local threadId = s.threadId
+        if not threadId then
+            local thread = s:request("threads", {}).threads[1]
+            if not thread then error("No active Lua thread", 0) end
+            threadId = thread.id
+        end
+        if not s.stop and not s.pendingStop then
+            s:request("pause", { threadId = threadId })
         end
         return {}
     elseif name == "wait" and arg == "" then
@@ -334,10 +344,10 @@ local function execute(s, name, arg)
         for _, bp in pairs(s.breakpoints) do list[#list + 1] = bp end
         table.sort(list, function(a, b) return a.id < b.id end)
         return { breakpoints = list }
-    elseif not s.stop then
-        error("Script is running. Use wait or pause first", 0)
     elseif name == "break" or name == "clear" or name == "logpoint" then
         return s:setBreakpoints(editBreakpoint(s, arg, name))
+    elseif not s.stop then
+        error("Script is running. Use wait or pause first", 0)
     elseif name == "locations" then
         local first, last = arg:match("^(%d+)%s+(%d+)$")
         first = positive(first or arg, "first line")
