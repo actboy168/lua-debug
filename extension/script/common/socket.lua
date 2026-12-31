@@ -35,11 +35,13 @@ local function close(fd)
     fd:close()
 end
 
-return function(param, options)
-    local mode, protocol, endpoint, path = parseAddress(param)
-    assert(endpoint, "Invalid address.")
-    local sequential = options and options.sequential
-    local listener, pending, session, accept
+local function open(param, onaccept)
+    local mode, protocol, endpoint, path
+    if type(param) == "string" then
+        mode, protocol, endpoint, path = parseAddress(param)
+        assert(endpoint, "Invalid address.")
+    end
+    local listener, pending, session
     local reader, writer
     local input = ""
     local output = {}
@@ -53,11 +55,6 @@ return function(param, options)
         input = ""
         stat = { debug = stat.debug }
         closefunc()
-        -- For short-lived CLI clients a new connection can arrive before
-        -- the previous close is delivered. Leave it in the listen backlog.
-        if sequential and listener then
-            assert(loop:submit_accept(listener, accept))
-        end
     end
 
     local function connected(fd)
@@ -100,12 +97,15 @@ return function(param, options)
         end
     end
 
-    accept = function(_, status, fd)
-        if listener and (not sequential or status ~= async.SUCCESS) then
+    local function accept(_, status, fd)
+        if listener then
             assert(loop:submit_accept(listener, accept))
         end
         if status == async.SUCCESS then
-            if listener and not session then
+            if listener and onaccept then
+                local client = open(fd)
+                if client then onaccept(client) end
+            elseif listener and not session then
                 connected(fd)
             else
                 fd:close()
@@ -134,7 +134,10 @@ return function(param, options)
         end
     end
 
-    if mode == "connect" then
+    if not mode then
+        connected(param)
+        if not session then return end
+    elseif mode == "connect" then
         connect()
     else
         listener = assert(socket.create(protocol))
@@ -202,3 +205,5 @@ return function(param, options)
     end
     return m
 end
+
+return open

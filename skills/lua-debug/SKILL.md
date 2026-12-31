@@ -31,7 +31,7 @@ Use a trusted `IP:PORT`, `[IPv6]:PORT` or `@PATH`. Omit the script and `--lua`. 
 
 To reuse VS Code's address and source mappings, run `lua-debug attach --config .vscode/launch.json --run`. Both `attach` and `launch` accept `--config FILE`. Add `--name NAME` if several Lua configurations match. Command-line options override the selected configuration.
 
-By default, `attach` stops at the next available Lua line. Use `attach --run ADDRESS` to get a `sessionId` without pausing. You can then use `break ID FILE:N` and `wait ID`.
+By default, `attach` stops at the next available Lua line. Use `attach --run ADDRESS` to get a `sessionId` without pausing. Set a breakpoint with `break ID FILE:N` and start `wait ID` in the background. You can still query `status` or edit breakpoints. A hit returns `event: "stopped"` with `reason: "breakpoint"` and the breakpoint ID in `hitBreakpointIds`. Editing breakpoints in a file replaces their IDs.
 
 `quit` detaches and lets Lua continue. The target keeps its own standard streams. A `terminated` event ends the debug session without a process exit code.
 
@@ -51,7 +51,7 @@ lua-debug batch ID "frame 1" next
 - Check `breakpoint.message` on `breakpoint` events. A syntax error leaves the breakpoint unverified. If a condition fails at runtime, the breakpoint stays verified and the debugger retries it on the next hit.
 - Expand a table with `variables ID REF` using a positive `variablesReference`. Use `variables ID REF named START COUNT` from `nextNamed` for fields and `variables ID REF START COUNT` from `nextIndex` for array elements. Starts are zero-based. To search field names for literal text, use `variables ID REF named 0 20 price` and keep the same text on later pages.
 - Get fresh references after switching frames or resuming. Repeated hits on the same line have distinct `stopId` values. Avoid `eval` calls that could change the state under investigation.
-- Use `continue` to wait for a stop or exit. For a long run, send `run` and query `lua-debug status ID` later. After requesting `pause`, confirm the stop with `status` or `wait`. A command timeout closes the session. To change the wait, use `lua-debug wait ID --timeout 30000`.
+- Use `continue` to resume and wait for a short run. For longer runs, use `run` followed by `wait ID`. A plain `wait` waits indefinitely and returns immediately if already stopped. Cancelling it or reaching an explicit timeout (`lua-debug wait ID --timeout 30000`, exit 124) keeps the session open. Other command timeouts close the session.
 
 ## Compare two stops
 

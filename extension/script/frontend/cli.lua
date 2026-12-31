@@ -338,7 +338,7 @@ local function execute(s, name, arg)
         error(name .. " requires a kept session", 0)
     end
     if s.pendingStop then s:waitForStop() end
-    if name == "status" and arg == "" then
+    if (name == "status" or name == "wait") and arg == "" then
         return s:status()
     elseif name == "pause" and arg == "" then
         local threadId = s.threadId
@@ -351,8 +351,6 @@ local function execute(s, name, arg)
             s:request("pause", { threadId = threadId })
         end
         return {}
-    elseif name == "wait" and arg == "" then
-        return s.stop and s:status() or s:waitForStop()
     elseif name == "breakpoints" and arg == "" then
         local list = {}
         for _, bp in pairs(s.breakpoints) do list[#list + 1] = bp end
@@ -455,24 +453,35 @@ end
 local function run(s, opts)
     local batch = s.sessionId ~= nil or #opts.commands > 0
     local i = 0
-    local function respond(name, f, ...)
-        s.deadline = time.monotonic() + opts.timeout
+    local function respond(name, arg, starting)
         local ok, result, code, close
-        if not s.finished then
-            ok, result = pcall(f, s, ...)
+        local wait = name == "wait" and arg == ""
+        if s.sessionId and not s.finished then
+            result, code = s.beforeCommand(wait, opts.timeout)
+        end
+        -- A wait timeout applies to the stop, not to fetching its stack frame.
+        s.deadline = time.monotonic() + (not wait and opts.timeout or 10000)
+        if not result and not s.finished then
+            if starting then
+                ok, result = pcall(start, s, opts)
+            else
+                ok, result = pcall(execute, s, name, arg)
+            end
             if ok and result.frame then
                 local available, src = pcall(readSource, s, 0)
                 if available and src then result.code = src.code end
             end
         end
         if s.finished then
-            result = s.finished
+            result = { event = s.finished.event, success = s.finished.success, exitCode = s.finished.exitCode }
             code, close = result.exitCode or 0, true
+        elseif code then
+            close = result.event == "terminated"
         elseif not ok or s.timedOut then
             result = { success = false, message = s.timedOut and "Debugger timed out" or tostring(result) }
             if s.timedOut then
                 code, close = 124, true
-            elseif f == start then
+            elseif starting then
                 code, close = 1, true
             elseif batch then
                 code = 1
@@ -494,8 +503,9 @@ local function run(s, opts)
         return code, close
     end
     local code, close
-    if opts.args then code, close = respond(opts.args.request, start, opts) end
+    if opts.args then code, close = respond(opts.args.request, nil, true) end
     while not code do
+        if s.sessionId and not s.client then return 0 end
         local line
         if batch then
             i = i + 1
@@ -508,7 +518,7 @@ local function run(s, opts)
         end
         local name, arg = line:match("^%s*(%S+)%s*(.-)%s*$")
         if name then
-            code, close = respond(name, execute, name, arg)
+            code, close = respond(name, arg)
         end
     end
     return code, close
@@ -519,7 +529,7 @@ return function(argv)
     if argv[1] == "--host" then
         return require("frontend.cli.host").serve(run, argv[2])
     end
-    local opts = { command = argv[1] or "help", commands = {}, breaks = {}, timeout = 10000 }
+    local opts = { command = argv[1] or "help", commands = {}, breaks = {} }
     local ok, usage = pcall(parse, argv, opts)
     if not ok then
         emit { command = opts.command, success = false, message = tostring(usage) }

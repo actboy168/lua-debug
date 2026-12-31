@@ -135,16 +135,25 @@ local function unix()
     for _ = 1, 5 do
         wait(10)
     end
-    local server = open("listen:" .. addr, { sequential = true })
-    exchange(server, client)
-    -- A new CLI invocation can connect before the old client closes.
+    local clients = {}
+    local server = open("listen:" .. addr, function(peer)
+        clients[#clients + 1] = peer
+    end)
+    local first = await(function() return clients[1] end)
+    exchange(first, client)
+    -- Each CLI connection has independent framing and can outlive its peers.
     local nextClient = open("connect:" .. addr)
+    local second = await(function() return clients[2] end)
     nextClient.sendmsg { seq = 102 }
     client.sendmsg { seq = 101 }
-    assert(await(server.recvmsg).seq == 101)
+    assert(await(second.recvmsg).seq == 102)
+    assert(await(first.recvmsg).seq == 101)
     client.closeall()
-    assert(await(server.recvmsg).seq == 102)
+    first.closeall()
+    second.sendmsg { seq = 103 }
+    assert(await(nextClient.recvmsg).seq == 103)
     nextClient.closeall()
+    second.closeall()
     server.closeall()
     fs.remove(fs.temp_directory_path() / name)
 end

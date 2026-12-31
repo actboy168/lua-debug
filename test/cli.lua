@@ -44,6 +44,14 @@ local function call(code, ...)
     return responses, output
 end
 
+local function reply(p)
+    for line in p.stdout:lines() do
+        local msg = json.decode(line)
+        if msg.command then return msg end
+    end
+    error("Missing command response")
+end
+
 local function help(...)
     local p <close> = spawn(...)
     p.stdin:close()
@@ -174,7 +182,9 @@ local function attach(version, mode)
             dbg:event("wait")
             io.read()
             dbg:event("update")
-            assert(chunk()(41) == 42)
+            local increment = chunk()
+            io.read()
+            assert(increment(41) == 42)
         ]]
     end
     local child <close> = assert(sp.spawn {
@@ -189,13 +199,35 @@ local function attach(version, mode)
             local first = call(0, "attach", "--run", "--config", config, "--idle-timeout", "10000")
             local id = assert(first[1].sessionId)
             assert(first[1].event == "running" and not first[1].stopId)
+            local function waiting(...)
+                local client = spawn("batch", id, "--timeout", "5000", "status", "wait", ...)
+                assert(reply(client).event == "running")
+                return client
+            end
+            -- All clients must get the same stop before a batch resumes or quits.
+            local waiter <close> = waiting("run")
+            local observer <close> = waiting()
             local busy = call(0, "batch", id, "status", "break module.lua:3", "pause")
             assert(busy[1].event == "running" and busy[2].breakpoints[1].requestedLine == 3)
+            child.stdin:write("\n")
+            child.stdin:flush()
+            local paused = reply(waiter)
+            assert(paused.command == "wait" and paused.reason == "pause", json.encode(paused))
+            local seen = reply(observer)
+            assert(seen.reason == "pause" and seen.stopId == paused.stopId)
+            assert(reply(waiter).event == "running")
+            check(waiter, 0)
+            check(observer, 0)
+            local second <close> = waiting()
+            local closer <close> = waiting("wait", "quit")
             child.stdin:close()
-            local last = call(0, "batch", id, "wait", "continue", "quit")
-            assert(last[1].reason == "pause" and last[1].stopId == 1)
-            assert(last[2].reason == "breakpoint" and last[2].frame.line == 3 and last[3].success)
-            assert(last[2].code:find("return n + 1", 1, true))
+            local hit = reply(second)
+            assert(hit.reason == "breakpoint" and hit.hitBreakpointIds[1] == busy[2].breakpoints[1].id)
+            assert(hit.stopId == 2 and hit.frame.line == 3 and hit.code:find("return n + 1", 1, true))
+            assert(reply(closer).stopId == hit.stopId and reply(closer).stopId == hit.stopId)
+            assert(reply(closer).command == "quit")
+            check(second, 0)
+            check(closer, 0)
         elseif mode == "break" then
             local first = call(0, "attach", address, "--keep", "--idle-timeout", "10000",
                 "--cwd", "test", "--break", "cli/target.lua:3", "-c", "eval x + y")
@@ -489,31 +521,40 @@ assert(caller[1].frame.line == 6 and tonumber(caller[2].result) == 40)
 assert(not call(1, "variables", id, tostring(ref))[1].success)
 assert(call(0, "quit", id)[1].success)
 
-local running = call(0, "launch", "--lua", arg[1], "--keep", "--idle-timeout", "5000",
-    "-c", "run", target, "timeout")
+local running = call(0, "launch", "--lua", arg[1], "--idle-timeout", "5000", target, "timeout")
 id = running[1].sessionId
-local busy = call(1, "batch", id, "status", "locals")
-assert(busy[1].event == "running" and not busy[2].success)
 do
-    -- Cancelling a shell invocation must not let its wait time out and
-    -- close the session, or execute the remaining quit command.
-    local waiter <close> = spawn("batch", id, "--timeout", "2000", "status", "wait", "quit")
-    local read = waiter.stdout:lines()
-    local reply
-    repeat
-        reply = json.decode(assert(read()))
-    until reply.command
-    assert(reply.command == "status" and reply.event == "running")
-    -- A client cancelled in the accept queue must not leave a pending quit.
+    -- Unlike wait, continue still owns the debugger until it returns.
+    local caller <close> = spawn("batch", id, "--timeout", "2000", "status", "continue", "quit")
+    assert(reply(caller).event == "stopped")
+    -- Cancelling a queued client must not leave a pending quit.
     local queued <close> = spawn("quit", id)
     require("bee.thread").sleep(50)
     assert(queued:kill(9))
     queued:wait()
+    assert(caller:kill(9))
+    caller:wait()
+end
+local busy = call(1, "batch", id, "status", "locals")
+assert(busy[1].event == "running" and not busy[2].success)
+do
+    local waiter <close> = spawn("batch", id, "status", "wait", "quit")
+    assert(reply(waiter).event == "running")
+    local timeout = call(124, "batch", id, "--timeout", "100", "wait", "quit")
+    assert(not timeout[1].success and timeout[1].command == "wait" and timeout[1].sessionId == id)
+    assert(timeout[1].skippedCommands[1] == "quit")
+    assert(call(0, "status", id)[1].event == "running")
     assert(waiter:kill(9))
     waiter:wait()
 end
-local paused = call(0, "batch", id, "pause", "quit")
-assert(paused[1].success and not paused[1].event and paused[2].success)
+do
+    local waiter <close> = spawn("batch", id, "status", "wait", "locals")
+    assert(reply(waiter).event == "running")
+    assert(call(0, "quit", id)[1].success)
+    local ended = reply(waiter)
+    assert(ended.command == "wait" and ended.event == "terminated" and ended.skippedCommands[1] == "locals")
+    check(waiter, 0)
+end
 
 local background, early = call(0, "launch", "--lua", arg[1], "--keep", "--idle-timeout", "5000",
     "-c", "run", target, "exit")

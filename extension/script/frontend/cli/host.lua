@@ -39,7 +39,7 @@ function host.client(opts, emit)
     -- A queued client can be cancelled before the host accepts it. Send
     -- commands only after the host is ready for this particular connection.
     client.sendmsg { hello = true }
-    local deadline = time.monotonic() + opts.timeout + 2000
+    local deadline = time.monotonic() + (opts.timeout or 10000) + 2000
     while true do
         local msg = client.recvmsg()
         if msg then
@@ -53,32 +53,61 @@ function host.client(opts, emit)
             else
                 emit(msg)
             end
-            deadline = time.monotonic() + opts.timeout + 2000
-        elseif closed or time.monotonic() >= deadline or (not ready and process and not process:is_running()) then
+        elseif closed or not ready and (time.monotonic() >= deadline or process and not process:is_running()) then
             break
         else
-            client.update(100)
+            -- Once connected, the host owns each command's deadline.
+            client.update(ready and -1 or 100)
         end
     end
     client.closeall()
     error("Session unavailable: " .. id, 0)
 end
 
-local function serve(s, listener, run)
-    local idle
-    local deadline = time.monotonic() + 5000
-    listener.event_close(function() s.clientConnected = false end)
+function host.serve(run, id)
+    if not id or #id ~= 16 or not id:match("^[a-f0-9]+$") then return 2 end
+    local s = newSession()
+    s.sessionId = id
+    local listener
+    local clients, waiting = {}, {}
+    local idle = 5000
+    local deadline = time.monotonic() + idle
+
+    local function accept(client)
+        clients[client] = true
+        client.event_close(function()
+            clients[client] = nil
+            if s.client == client then s.client = nil end
+            if waiting[client] then
+                waiting[client] = nil
+                deadline = time.monotonic() + idle
+            end
+        end)
+    end
+
+    -- Suspend only between commands. DAP requests still run one at a time.
+    function s.beforeCommand(wait, timeout)
+        if s.stop or s.pendingStop then
+            -- Deliver the stop to every waiter before a batch can resume or quit.
+            if next(waiting) then return coroutine.yield() end
+        elseif wait then
+            waiting[s.client] = timeout and time.monotonic() + timeout or math.huge
+            return coroutine.yield()
+        end
+    end
 
     -- Drain output and events during 'run' even without a client.
     local pending, bytes, dropped = {}, 0, 0
     function s.emit(msg)
         local size = #(msg.output or "") + #(msg.oldValue or "") + #(msg.newValue or "")
             + #(msg.breakpoint and msg.breakpoint.message or "")
-        if s.clientConnected then
-            listener.sendmsg(msg)
+        if s.client then
+            s.client.sendmsg(msg)
         elseif msg.command then
             -- A disconnected client's reply does not belong to the next one.
             return
+        elseif next(waiting) then
+            for client in pairs(waiting) do client.sendmsg(msg) end
         elseif #pending < 256 and bytes + size <= 65536 then
             pending[#pending + 1] = msg
             bytes = bytes + size
@@ -87,56 +116,84 @@ local function serve(s, listener, run)
         end
     end
 
-    while time.monotonic() < deadline do
-        local req = listener.recvmsg()
-        if req and req.hello then
-            listener.sendmsg { ready = true }
-        elseif req then
-            s.clientConnected = true
-            for _, msg in ipairs(pending) do listener.sendmsg(msg) end
-            if dropped > 0 then listener.sendmsg { event = "outputTruncated", droppedEvents = dropped } end
-            pending, bytes, dropped = {}, 0, 0
-            if not s.socket then
-                assert(req.args and req.keep)
-                idle = req.idleTimeout or 600000
-            else
-                req.args = nil
-            end
-            local code, close = run(s, req)
-            s.deadline = nil
-            if s.clientConnected then listener.sendmsg { done = code } end
-            s.clientConnected = false
-            if close then return end
-            deadline = time.monotonic() + idle
-        else
-            local timeout = math.min(1000, math.max(0, deadline - time.monotonic()))
-            if not s.socket or s.finished then
-                listener.update(timeout)
-            else
-                -- The CLI socket and the DAP socket share the bee.async loop.
-                local ok, err = pcall(s.poll, s, (not s.process or s.stop or s.pendingStop) and timeout or 10)
-                if not ok and not s.finished then error(err, 0) end
+    local function dispatch(client, ...)
+        waiting[client] = nil
+        s.client = client
+        local code, close = client.run(...)
+        s.deadline = nil
+        deadline = time.monotonic() + idle
+        if s.client then
+            s.client = nil
+            if code then
+                client.run = nil
+                client.sendmsg { done = code }
             end
         end
+        return close
     end
-end
 
-function host.serve(run, id)
-    if not id or #id ~= 16 or not id:match("^[a-f0-9]+$") then return 2 end
-    local s = newSession()
-    s.sessionId = id
-    local dir = directory(s.sessionId)
+    local function step()
+        local now = time.monotonic()
+        local wake = next(waiting) and math.huge or deadline
+        for client, expires in pairs(waiting) do
+            if s.pendingStop or s.stop or s.finished then
+                return dispatch(client)
+            elseif now >= expires then
+                return dispatch(client, { success = false, message = "Debugger timed out" }, 124)
+            end
+            wake = math.min(wake, expires)
+        end
+        if now >= wake then return true end
+        for client in pairs(clients) do
+            if client.run and not waiting[client] then
+                return dispatch(client)
+            end
+            local req = client.recvmsg()
+            if req and req.hello then
+                client.sendmsg { ready = true }
+                return
+            elseif req then
+                if not s.socket then
+                    assert(req.args and req.keep)
+                    idle = req.idleTimeout or 600000
+                else
+                    req.args = nil
+                end
+                for _, msg in ipairs(pending) do client.sendmsg(msg) end
+                if dropped > 0 then client.sendmsg { event = "outputTruncated", droppedEvents = dropped } end
+                pending, bytes, dropped = {}, 0, 0
+                client.run = coroutine.wrap(run)
+                return dispatch(client, s, req)
+            end
+        end
+        local timeout = math.min(1000, wake - now)
+        if not s.socket or s.finished then
+            listener.update(timeout)
+        else
+            -- The CLI sockets and the DAP socket share the bee.async loop.
+            if s.process and not (s.stop or s.pendingStop) then timeout = math.min(timeout, 10) end
+            local ok, err = pcall(s.poll, s, timeout)
+            if not ok and not s.finished then error(err, 0) end
+        end
+    end
+
+    local dir = directory(id)
     assert(fs.create_directory(dir))
     local path = dir / "socket"
-    local listener
     local ok = pcall(function()
         if platform.os ~= "windows" then
             fs.permissions(dir, 0x1c0) -- 0700
         end
-        listener = socket("listen:@" .. path:string(), { sequential = true })
-        serve(s, listener, run)
+        listener = socket("listen:@" .. path:string(), accept)
+        while not step() do end
+        for client in pairs(clients) do
+            if client.run then
+                dispatch(client, { success = true, event = "terminated" }, 0)
+            end
+        end
     end)
     if listener then listener.closeall() end
+    for client in pairs(clients) do client.closeall() end
     try.remove(path)
     try.remove(dir)
     s:close()

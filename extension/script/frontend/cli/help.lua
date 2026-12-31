@@ -12,7 +12,7 @@ local commands = {
     { "out ID", "Step out of the current function." },
     { "run ID", "Resume without waiting for a stop." },
     { "pause ID", "Request a pause. Use wait to receive the stop." },
-    { "wait ID", "Wait for a stop or exit." },
+    { "wait ID [--timeout MS]", "Wait for a stop or exit without blocking other commands." },
     { "batch ID COMMAND [COMMAND ...]", "Run one command per argument, stopping on failure or exit." },
     { "quit ID", "End a launched script or detach and let the attached script resume." },
 
@@ -43,7 +43,7 @@ local startOptions = [[
   --name NAME        Select a configuration when several match
   --break LOCATION   Run to a breakpoint (repeatable, e.g. "file.lua:5 if x > 2")
   --run              Skip the entry stop
-  --timeout MS       Maximum wait per command (default 10000)
+  --timeout MS       Command timeout (default 10000, unlimited for wait)
   --idle-timeout MS  Close an idle session (default 600000)
   --interactive      Read commands from stdin in the foreground
   -c COMMAND         Run commands in order and exit (repeatable)
@@ -80,6 +80,10 @@ for a breakpoint. Quit detaches and resumes Lua.
 ]]
             end
             usage = usage .. startOptions
+        elseif name == "wait" then
+            usage = usage .. "Wait indefinitely by default. A timeout exits with code 124 and keeps the session open.\n"
+        elseif name == "batch" then
+            usage = usage .. "Use --timeout MS after ID to set a per-command timeout (default 10000, unlimited for wait).\n"
         elseif name ~= "dap" then
             usage = usage .. "Use --timeout MS directly after ID to change the 10000 ms timeout.\n"
         end

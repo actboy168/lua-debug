@@ -146,7 +146,7 @@ function session:waitForStop()
     while not self.pendingStop do
         -- Finish DAP requests normally, but abandon a cancelled client's
         -- wait before its command deadline can tear down a kept session.
-        if self.sessionId and not self.clientConnected then
+        if self.sessionId and not self.client then
             error("Client disconnected", 0)
         end
         self:poll()
