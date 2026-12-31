@@ -83,18 +83,9 @@ local function parse(argv, opts)
         return
     end
     local i = 2
-    local args, interactive, address
+    local args, interactive, address, config, name
     if command == "launch" or command == "attach" then
-        args = {
-            request = command,
-            type = "lua",
-            stopOnEntry = true,
-            -- The bundled Windows interpreters read filenames through the CRT.
-            sourceCoding = platform.os == "windows" and "ansi" or "utf8",
-            console = "internalConsole",
-            cwd = fs.current_path():string(),
-            outputCapture = {},
-        }
+        args = { request = command, type = "lua", console = "internalConsole" }
         opts.args = args
     else
         local id = argv[i]
@@ -121,12 +112,12 @@ local function parse(argv, opts)
             break
         elseif not args then
             break
+        elseif option == "--config" then
+            config = absolute(value())
+        elseif option == "--name" then
+            name = value()
         elseif option == "--lua" and command == "launch" then
-            local v = value()
-            if not v:match("^lua5[1-5]$") and v ~= "luajit" and v ~= "lua-latest" then
-                error("Unknown Lua version " .. v, 0)
-            end
-            args.luaVersion = v
+            args.luaVersion = value()
         elseif option == "--cwd" then
             args.cwd = absolute(value())
         elseif option == "--interactive" then
@@ -160,27 +151,50 @@ local function parse(argv, opts)
     if opts.idleTimeout and not opts.keep then
         error("--idle-timeout requires a kept session", 0)
     end
+    if config then
+        require("frontend.cli.config")(args, config, name)
+        opts.projectRoot = args.workspaceFolder
+    elseif name then
+        error("--name requires --config", 0)
+    end
+    if args.stopOnEntry == nil then args.stopOnEntry = true end
+    -- The bundled Windows interpreters read filenames through the CRT.
+    args.sourceCoding = args.sourceCoding or (platform.os == "windows" and "ansi" or "utf8")
+    args.outputCapture = args.outputCapture or {}
+    args.cwd = args.cwd or fs.current_path():string()
     if not fs.is_directory(args.cwd) then
         error("Directory not found: " .. args.cwd, 0)
     end
-    args.workspaceFolder = args.cwd
+    args.workspaceFolder = args.workspaceFolder or args.cwd
     if command == "attach" then
-        if not address then
+        if not address and argv[i] then
             address = argv[i]
             i = i + 1
         end
-        if not address or argv[i] then error("Expected attach [options] ADDRESS", 0) end
+        address = address or args.address
+        if type(address) ~= "string" or argv[i] then error("Expected attach [options] ADDRESS", 0) end
         args.address = attachAddress(address)
+        opts.projectRoot = args.cwd
         opts.attachRunning = opts.keep and not args.stopOnEntry and #opts.breaks == 0
         return
     end
-    if not argv[i] then error("Expected a Lua script. See lua-debug help launch", 0) end
-    args.luaVersion = args.luaVersion or "lua54"
-    args.program = absolute(argv[i])
+    local v = args.luaVersion or "lua54"
+    if type(v) ~= "string" or (not v:match("^lua5[1-5]$") and v ~= "luajit" and v ~= "lua-latest") then
+        error("Unknown Lua version " .. tostring(v), 0)
+    end
+    args.luaVersion = v
+    if argv[i] then
+        args.program = absolute(argv[i])
+        if argv[i + 1] then args.arg = { table.unpack(argv, i + 1) } end
+    elseif type(args.program) == "string" then
+        args.program = (fs.path(args.cwd) / args.program):lexically_normal():string()
+    else
+        error("Expected a Lua script. See lua-debug help launch", 0)
+    end
     if not fs.is_regular_file(args.program) then
         error("Script not found: " .. args.program, 0)
     end
-    args.arg = { table.unpack(argv, i + 1) }
+    args.arg = args.arg or {}
 end
 
 local function editBreakpoint(s, location, command)
@@ -221,7 +235,7 @@ end
 local function start(s, opts)
     s.breaks = {}
     s.program = opts.args.program
-    if opts.args.request == "attach" then s.projectRoot = opts.args.cwd end
+    s.projectRoot = opts.projectRoot
     for _, location in ipairs(opts.breaks) do
         editBreakpoint(s, location)
     end

@@ -5,6 +5,7 @@ local json = dofile "3rd/json.lua/json.lua"
 local exe = require("bee.platform").os == "windows" and "lua-debug.exe" or "lua-debug"
 local cli = fs.absolute(fs.path("publish/bin") / exe)
 local target = "test/cli/target.lua"
+local config = "test/cli/.vscode/launch.json"
 local root = fs.absolute(fs.path "publish")
 package.path = (root / "script/?.lua"):string() .. ";" .. package.path
 
@@ -164,8 +165,17 @@ local function attach(version, mode)
     local init = ('dofile("publish/script/debugger.lua"):start{address=%q, luaVersion=%q}:event("wait")')
         :format(address, version)
     if mode == "run" then
-        -- Hold the target until the CLI has returned a session and requested a pause.
-        init = 'local dbg = ' .. init .. '; io.read(); dbg:event("update")'
+        -- Reuse one project-relative chunk across two debugger connections.
+        init = 'local dbg = ' .. init .. [[
+            local f = assert(io.open("test/cli/module.lua"))
+            local chunk = assert((loadstring or load)(f:read("*a"), "@module.lua"))
+            f:close()
+            assert(chunk()(40) == 41)
+            dbg:event("wait")
+            io.read()
+            dbg:event("update")
+            assert(chunk()(41) == 42)
+        ]]
     end
     local child <close> = assert(sp.spawn {
         cmd.args[1], "-e", "io.stdout:setvbuf('no') " .. init, target, "attached",
@@ -173,15 +183,19 @@ local function attach(version, mode)
     })
     local ok, err = xpcall(function()
         if mode == "run" then
-            local first = call(0, "attach", "--run", address, "--idle-timeout", "10000")
+            local old = call(0, "attach", address, "--break", "module.lua:3", "-c", "quit")
+            assert(old[1].reason == "breakpoint" and not old[1].code)
+            assert(sp.setenv("LUA_DEBUG_TEST_ADDRESS", address))
+            local first = call(0, "attach", "--run", "--config", config, "--idle-timeout", "10000")
             local id = assert(first[1].sessionId)
             assert(first[1].event == "running" and not first[1].stopId)
-            local busy = call(0, "batch", id, "status", "break " .. target .. ":3", "pause")
+            local busy = call(0, "batch", id, "status", "break module.lua:3", "pause")
             assert(busy[1].event == "running" and busy[2].breakpoints[1].requestedLine == 3)
             child.stdin:close()
             local last = call(0, "batch", id, "wait", "continue", "quit")
             assert(last[1].reason == "pause" and last[1].stopId == 1)
             assert(last[2].reason == "breakpoint" and last[2].frame.line == 3 and last[3].success)
+            assert(last[2].code:find("return n + 1", 1, true))
         elseif mode == "break" then
             local first = call(0, "attach", address, "--keep", "--idle-timeout", "10000",
                 "--cwd", "test", "--break", "cli/target.lua:3", "-c", "eval x + y")
@@ -399,6 +413,13 @@ end
 assert(help("locals", "--help"):find("lua-debug locals ID", 1, true))
 assert(help("eval", "--help"):find("lua-debug eval ID EXPR", 1, true))
 assert(help("quit", "--help"):find("lua-debug quit ID", 1, true))
+assert(call(2, "launch", "--config", config)[1].message:find("--name", 1, true))
+assert(not call(2, "attach", "--config", config, "--name", "Script")[1].success)
+assert(not call(2, "launch", "--name", "Script", target)[1].success)
+local configured, logs = call(0, "launch", "--name", "Script", "--config", config,
+    "--lua", arg[1], "--break", "target.lua:3", "-c", "continue")
+assert(configured[1].frame.line == 3 and configured[2].event == "exited")
+assert(logs.stdout:find("configured\t42", 1, true))
 subcommands(arg[1])
 for _, version in ipairs(arg) do
     test(version)

@@ -18,7 +18,8 @@ local function makeSkipFile(pattern)
     skipFiles[#skipFiles + 1] = ('^%s$'):format(fs.source_native(fs.source_normalize(pattern)):gsub('[%^%$%(%)%%%.%[%]%+%-%?]', '%%%0'):gsub('%*', '.*'))
 end
 
-ev.on('initializing', function(config)
+local function initPaths(config)
+    knownClientPath = {}
     workspaceFolder = config.workspaceFolder
     sourceUtf8 = config.sourceCoding == 'utf8'
     skipFiles = {}
@@ -39,7 +40,7 @@ ev.on('initializing', function(config)
             sourceMaps[#sourceMaps + 1] = sm
         end
     end
-end)
+end
 
 ev.on('terminated', function()
     skipFiles = {}
@@ -52,12 +53,9 @@ local function glob_match(pattern, target)
 end
 
 local function glob_replace(pattern, path, nativePath)
-    local res = table.pack(nativePath:match(pattern[1]))
-    if res[1] == nil then
-        return false
-    end
-    local sz = res[1]
-    return pattern[2]:gsub("%*", path:sub(sz))
+    local start = nativePath:match(pattern[1])
+    if not start then return end
+    return pattern[2]:gsub("%*", function() return path:sub(start) end)
 end
 
 local function covertPath(p)
@@ -143,6 +141,19 @@ local function create(source)
         }
     end
 end
+
+ev.on('initializing', function(config)
+    initPaths(config)
+    -- A new client can map the same loaded functions to different local files.
+    for name, src in pairs(sourcePool) do
+        if src.path or src.skippath then
+            local mapped = create(name)
+            mapped.protos = src.protos or mapped.protos
+            mapped.lineinfo = src.lineinfo
+            sourcePool[name] = mapped
+        end
+    end
+end)
 
 local m = {}
 

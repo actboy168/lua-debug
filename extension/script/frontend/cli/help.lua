@@ -1,7 +1,7 @@
 local commands = {
     "Start debugging",
-    { "launch [options] SCRIPT [ARG ...]", "Start a Lua script." },
-    { "attach [options] ADDRESS", "Connect to a Lua debugger at IP:PORT, [IPv6]:PORT or @PATH." },
+    { "launch [options] [SCRIPT [ARG ...]]", "Start a Lua script." },
+    { "attach [options] [ADDRESS]", "Connect to a Lua debugger at IP:PORT, [IPv6]:PORT or @PATH." },
     { "dap [PORT]", "Run the debug adapter over stdio or listen on 127.0.0.1:PORT." },
 
     "Control a session",
@@ -39,6 +39,8 @@ local commands = {
 }
 
 local startOptions = [[
+  --config FILE      Load a Lua configuration from launch.json
+  --name NAME        Select a configuration when several match
   --break LOCATION   Run to a breakpoint (repeatable, e.g. "file.lua:5 if x > 2")
   --run              Skip the entry stop
   --timeout MS       Maximum wait per command (default 10000)

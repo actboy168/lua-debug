@@ -1,0 +1,26 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "type": "lua",
+            "request": "attach",
+            "name": "Attach",
+            // The test target loads chunks relative to this folder.
+            "address": "${env:LUA_DEBUG_TEST_ADDRESS}",
+            "sourceMaps": [["*", "${workspaceFolder}/*"]],
+        },
+        {
+            "type": "lua",
+            "request": "launch",
+            "name": "Script",
+            "program": "${workspaceFolder}/target.lua",
+            "arg": ["configured"]
+        },
+        {
+            "type": "lua",
+            "request": "launch",
+            "name": "Lines",
+            "program": "lines.lua"
+        }
+    ]
+}

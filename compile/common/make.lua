@@ -1,8 +1,8 @@
 local lm = require 'luamake'
 
 lm:copy 'copy_json' {
-    inputs = '3rd/json.lua/json.lua',
-    outputs = 'publish/script/common/json.lua'
+    inputs = { '3rd/json.lua/json.lua', '3rd/json.lua/jsonc.lua' },
+    outputs = { 'publish/script/common/json.lua', 'publish/script/common/jsonc.lua' },
 }
 
 lm:copy 'copy_bootstrap' {

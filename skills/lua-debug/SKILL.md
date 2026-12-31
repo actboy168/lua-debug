@@ -29,6 +29,8 @@ lua-debug attach --break "main.lua:17" 127.0.0.1:4278
 
 Use a trusted `IP:PORT`, `[IPv6]:PORT` or `@PATH`. Omit the script and `--lua`. Resolve relative breakpoint paths from `--cwd` (default current directory).
 
+To reuse VS Code's address and source mappings, run `lua-debug attach --config .vscode/launch.json --run`. Both `attach` and `launch` accept `--config FILE`. Add `--name NAME` if several Lua configurations match. Command-line options override the selected configuration.
+
 By default, `attach` stops at the next available Lua line. Use `attach --run ADDRESS` to get a `sessionId` without pausing. You can then use `break ID FILE:N` and `wait ID`.
 
 `quit` detaches and lets Lua continue. The target keeps its own standard streams. A `terminated` event ends the debug session without a process exit code.

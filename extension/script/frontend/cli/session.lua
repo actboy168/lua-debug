@@ -209,7 +209,7 @@ local function processArgs(args, root)
     for _, v in ipairs(args.arg) do
         argv[#argv + 1] = v == "" and " " or v
     end
-    args.skipFiles = { wrapper }
+    args.skipFiles[#args.skipFiles + 1] = wrapper
     return setmetatable({ program = wrapper, arg = argv }, { __index = args })
 end
 
@@ -234,9 +234,10 @@ end
 
 function session:start(args)
     require("frontend.platform_os").init(args)
+    args.skipFiles = args.skipFiles or {}
     if args.request == "attach" then
         -- Skip dbg:event("wait") in the target's copy of debugger.lua.
-        args.skipFiles = { "${debugger}" }
+        args.skipFiles[#args.skipFiles + 1] = "${debugger}"
         self.socket = socket("connect:" .. args.address)
     else
         launch(self, args)
