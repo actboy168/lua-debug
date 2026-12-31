@@ -9,6 +9,8 @@ on:
 jobs:
   compile:
     runs-on: ${{ matrix.os }}
+    permissions:
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
